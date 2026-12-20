@@ -36,14 +36,13 @@ export const onRequestPost: PagesFunction<Env> = async ({ request, env }) => {
     return Number.isFinite(n) ? n : fallback
   }
   await env.DB.prepare(
-    `INSERT INTO models (id, name, base_url, api_key_enc, model_id, protocol, priority, enabled, max_context, temperature, supports_stream, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    `INSERT INTO models (id, name, base_url, api_key_enc, model_id, protocol, priority, enabled, max_context, supports_stream, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
   ).bind(
     id, name, base_url, enc, model_id, protocol,
     Math.trunc(num(body.priority, 100)),
     body.enabled === false ? 0 : 1,
     Math.max(1, Math.trunc(num(body.max_context, 20))),
-    Math.min(2, Math.max(0, num(body.temperature, 0.7))),
     body.supports_stream === false ? 0 : 1,
     now, now
   ).run()

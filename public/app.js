@@ -1,6 +1,6 @@
 'use strict'
 
-const APP_VERSION = 'v2026-12-21.5 (a775eb4+)'
+const APP_VERSION = 'v2026-12-21.6 (4c61fd2+)'
 const $ = (id) => document.getElementById(id)
 const state = {
   conversations: [],
@@ -577,7 +577,6 @@ function renderModelCards() {
         <div>协议 <b>${m.protocol === 'gemini' ? 'Gemini 原生' : 'OpenAI 兼容'}</b></div>
         <div>模型 ID <b>${escapeHtml(m.model_id)}</b></div>
         <div>上下文 <b>${m.max_context} 条</b></div>
-        <div>温度 <b>${m.temperature}</b></div>
         <div>流式 <b>${m.supports_stream ? '是' : '否'}</b></div>
         <div>接口 <b>${escapeHtml(m.base_url)}</b></div>
       </div>
@@ -626,8 +625,6 @@ function openModal(model) {
   $('fetch-hint').className = 'fetch-hint'
   $('f-priority').value = model?.priority ?? 100
   $('f-context').value = model?.max_context ?? 20
-  $('f-temp').value = model?.temperature ?? 0.7
-  $('f-temp-val').textContent = model?.temperature ?? 0.7
   $('f-enabled').checked = model ? !!model.enabled : true
   $('f-stream').checked = model ? !!model.supports_stream : true
   $('modal-msg').textContent = ''
@@ -636,7 +633,6 @@ function openModal(model) {
 }
 
 function closeModal() { $('model-modal').classList.add('hidden') }
-on('f-temp', 'input', (e) => { $('f-temp-val').textContent = e.target.value })
 
 on(document.querySelector('[data-preset="gemini"]'), 'click', () => {
   $('f-protocol').value = 'openai'
@@ -769,7 +765,6 @@ function collectForm() {
     api_key: $('f-key').value.trim(),
     priority: Number($('f-priority').value) || 100,
     max_context: Number($('f-context').value) || 20,
-    temperature: Number($('f-temp').value),
     enabled: $('f-enabled').checked,
     supports_stream: $('f-stream').checked,
   }
@@ -799,7 +794,6 @@ on('modal-save', 'click', async () => {
       name_prefix: data.name, // 显示名称作为前缀，实际名称 = 前缀 · 模型ID
       priority: data.priority,
       max_context: data.max_context,
-      temperature: data.temperature,
       enabled: data.enabled,
       supports_stream: data.supports_stream,
     }

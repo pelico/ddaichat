@@ -3,7 +3,7 @@ import { encryptSecret, newId } from '../../../lib/crypto'
 import type { Env } from '../../../lib/types'
 
 // POST /api/models/batch - 从上游拉取的模型中批量添加
-// 公共配置（base_url/protocol/api_key/temperature 等）共用，每个模型单独一条记录
+// 公共配置（base_url/protocol/api_key 等）共用，每个模型单独一条记录
 export const onRequestPost: PagesFunction<Env> = async ({ request, env }) => {
   let body: Record<string, unknown>
   try {
@@ -32,7 +32,6 @@ export const onRequestPost: PagesFunction<Env> = async ({ request, env }) => {
   const namePrefix = String(body.name_prefix ?? '').trim()
   const startPriority = Number(body.priority ?? 100) || 100
   const maxContext = Number(body.max_context ?? 20) || 20
-  const temperature = Number(body.temperature ?? 0.7)
   const enabled = body.enabled === false ? 0 : 1
   const stream = body.supports_stream === false ? 0 : 1
   const enc = await encryptSecret(api_key, env.APP_SECRET)
@@ -42,12 +41,12 @@ export const onRequestPost: PagesFunction<Env> = async ({ request, env }) => {
   const stmts = modelIds.map((mid, i) => {
     const name = namePrefix ? `${namePrefix} · ${mid}` : mid
     return env.DB.prepare(
-      `INSERT INTO models (id, name, base_url, api_key_enc, model_id, protocol, priority, enabled, max_context, temperature, supports_stream, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      `INSERT INTO models (id, name, base_url, api_key_enc, model_id, protocol, priority, enabled, max_context, supports_stream, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     ).bind(
       newId(), name, base_url, enc, mid, protocol,
       startPriority + i * 10, // 按勾选顺序递增，间距 10 便于后续插入
-      enabled, maxContext, temperature, stream, now, now
+      enabled, maxContext, stream, now, now
     )
   })
   await env.DB.batch(stmts)

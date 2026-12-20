@@ -47,10 +47,8 @@ function buildRequest(model: PublicModel, messages: ChatMessage[], stream: boole
       if (last && last.role === role) last.parts.push({ text: m.content })
       else contents.push({ role, parts: [{ text: m.content }] })
     }
-    const body: Record<string, unknown> = {
-      contents,
-      generationConfig: { temperature: model.temperature },
-    }
+    // 不传 temperature：交给上游用官方默认值，避免影响推理质量或与部分模型不兼容
+    const body: Record<string, unknown> = { contents }
     if (systemParts.length) body.systemInstruction = { parts: systemParts }
     return {
       url,
@@ -74,7 +72,6 @@ function buildRequest(model: PublicModel, messages: ChatMessage[], stream: boole
       model: model.model_id,
       messages,
       stream,
-      temperature: model.temperature,
     }),
     protocol: 'openai',
     stream,
