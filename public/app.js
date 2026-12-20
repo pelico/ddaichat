@@ -1,6 +1,6 @@
 'use strict'
 
-const APP_VERSION = 'v2026-12-21.2 (3deb373+)'
+const APP_VERSION = 'v2026-12-21.3 (aab44f4+)'
 const $ = (id) => document.getElementById(id)
 const state = {
   conversations: [],
@@ -11,6 +11,7 @@ const state = {
   abort: null,
 }
 let editingId = null
+let testCreatedId = null // 添加模式下「测试连接」临时创建的模型，保存时复用/清理
 
 // 安全绑定：单个元素缺失只警告，不中断后续绑定（避免缓存不一致时整页按钮失灵）
 function on(target, evt, fn) {
@@ -456,6 +457,7 @@ on('model-modal', 'click', (e) => { if (e.target === $('model-modal')) closeModa
 
 function openModal(model) {
   editingId = model ? model.id : null
+  testCreatedId = null
   $('modal-title').textContent = model ? '编辑模型' : '添加模型'
   $('f-name').value = model?.name || ''
   $('f-protocol').value = model?.protocol || 'openai'
@@ -467,6 +469,11 @@ function openModal(model) {
   $('f-modellist').innerHTML = ''
   $('f-modellist-wrap').classList.add('hidden')
   updateModelListCount()
+  // 编辑模式为单选替换，添加模式才支持多选批量添加
+  $('modellist-title').textContent = model
+    ? '从列表选择（编辑模式：单选替换模型 ID）'
+    : '从列表选择（可多选，保存后批量添加）'
+  $('modellist-actions').classList.toggle('hidden', !!model)
   $('fetch-hint').textContent = model ? '编辑时可直接拉取，Key 留空则用已保存的' : '填好接口地址和 Key 后点击拉取'
   $('fetch-hint').className = 'fetch-hint'
   $('f-priority').value = model?.priority ?? 100
@@ -650,6 +657,11 @@ on('modal-save', 'click', async () => {
     }
     const res = await api('/api/models/batch', { method: 'POST', body: JSON.stringify(batchBody) })
     if (res.ok) {
+      // 清掉添加模式下「测试连接」临时创建的那条，避免重复
+      if (testCreatedId) {
+        try { await api(`/api/models/${testCreatedId}`, { method: 'DELETE' }) } catch { /* 清理失败不影响主流程 */ }
+        testCreatedId = null
+      }
       toast(`已添加 ${res.data.count} 个模型`)
       closeModal()
       await loadModels()
@@ -672,10 +684,12 @@ on('modal-save', 'click', async () => {
     $('modal-msg').className = 'modal-msg err'
     return
   }
-  const res = editingId
-    ? await api(`/api/models/${editingId}`, { method: 'PUT', body: JSON.stringify(data) })
+  const targetId = editingId || testCreatedId
+  const res = targetId
+    ? await api(`/api/models/${targetId}`, { method: 'PUT', body: JSON.stringify(data) })
     : await api('/api/models', { method: 'POST', body: JSON.stringify(data) })
   if (res.ok) {
+    testCreatedId = null
     toast('保存成功')
     closeModal()
     await loadModels()
@@ -694,18 +708,22 @@ on('modal-test', 'click', async () => {
     msg.className = 'modal-msg err'
     return
   }
-  // 若正在编辑且未填 key，先保存再测试
-  let testId = editingId
-  if (editingId && data.api_key) {
-    const r = await api(`/api/models/${editingId}`, { method: 'PUT', body: JSON.stringify(data) })
+  // 编辑模式：填了 Key 就先保存再测试，留空则直接用已保存的
+  if (editingId) {
+    if (data.api_key) {
+      const r = await api(`/api/models/${editingId}`, { method: 'PUT', body: JSON.stringify(data) })
+      if (!r.ok) { msg.textContent = r.data.error || '保存失败'; msg.className = 'modal-msg err'; return }
+    }
+  } else {
+    // 添加模式：首次测试先创建临时记录（记在 testCreatedId，不改变多选语义），之后再测则更新这条
+    if (!testCreatedId && !data.api_key) { msg.textContent = '请填写 API Key'; msg.className = 'modal-msg err'; return }
+    const r = testCreatedId
+      ? await api(`/api/models/${testCreatedId}`, { method: 'PUT', body: JSON.stringify(data) })
+      : await api('/api/models', { method: 'POST', body: JSON.stringify(data) })
     if (!r.ok) { msg.textContent = r.data.error || '保存失败'; msg.className = 'modal-msg err'; return }
-  } else if (!editingId) {
-    if (!data.api_key) { msg.textContent = '请填写 API Key'; msg.className = 'modal-msg err'; return }
-    const r = await api('/api/models', { method: 'POST', body: JSON.stringify(data) })
-    if (!r.ok) { msg.textContent = r.data.error || '保存失败'; msg.className = 'modal-msg err'; return }
-    testId = r.data.id
-    editingId = testId
+    if (!testCreatedId) testCreatedId = r.data.id
   }
+  const testId = editingId || testCreatedId
   if (!testId) { msg.textContent = '请先保存模型'; msg.className = 'modal-msg err'; return }
   msg.textContent = '测试中…'
   msg.className = 'modal-msg'

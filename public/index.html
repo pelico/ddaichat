@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover, maximum-scale=1.0, user-scalable=no">
   <meta name="theme-color" content="#0f1115">
   <title>ddaichat</title>
-  <link rel="stylesheet" href="/styles.css?v=20261221b">
+  <link rel="stylesheet" href="/styles.css?v=20261221c">
   <script src="https://cdn.jsdelivr.net/npm/marked@12/marked.min.js"></script>
   <script src="https://cdn.jsdelivr.net/npm/dompurify@3/dist/purify.min.js"></script>
 </head>
@@ -140,8 +140,8 @@
         </div>
         <div class="hidden" id="f-modellist-wrap">
           <div class="modellist-head">
-            <span>从列表选择（可多选）</span>
-            <span class="modellist-actions">
+            <span id="modellist-title">从列表选择（可多选）</span>
+            <span class="modellist-actions" id="modellist-actions">
               <button type="button" class="modellist-action" id="modellist-all">全选</button>
               <button type="button" class="modellist-action" id="modellist-none">清空</button>
             </span>
@@ -172,6 +172,6 @@
   </div>
 
   <div class="toast" id="toast"></div>
-  <script src="/app.js?v=20261221b"></script>
+  <script src="/app.js?v=20261221c"></script>
 </body>
 </html>
