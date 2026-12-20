@@ -1,6 +1,6 @@
 'use strict'
 
-const APP_VERSION = 'v2026-12-21.7 (2d24d88+)'
+const APP_VERSION = 'v2026-12-21.8 (0579762+)'
 const $ = (id) => document.getElementById(id)
 const state = {
   conversations: [],
