@@ -145,6 +145,7 @@ a { color: var(--accent-2); }
 .wait-head { color: var(--text); font-size: 14px; word-break: break-word; }
 .wait-switch { color: var(--accent-2); }
 .wait-timer { color: var(--accent-2); font-variant-numeric: tabular-nums; }
+.wait-sub { opacity: .7; }
 .wait-queue, .wait-skipped, .wait-note { font-size: 12px; word-break: break-all; }
 .wait-cur { color: var(--accent-2); font-weight: 600; }
 .wait-failed { opacity: .8; }

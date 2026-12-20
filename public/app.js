@@ -1,6 +1,6 @@
 'use strict'
 
-const APP_VERSION = 'v2026-12-21.8 (0579762+)'
+const APP_VERSION = 'v2026-12-21.9 (c108bf5+)'
 const $ = (id) => document.getElementById(id)
 const state = {
   conversations: [],
@@ -430,42 +430,36 @@ async function send() {
     const totalWait = Math.max(0, Math.round((now - requestStart) / 1000))
     const rows = []
     if (switchInfo) {
-      const reason = switchInfo.reason ? `（${escapeHtml(String(switchInfo.reason).slice(0, 160))}）` : ''
+      const reason = switchInfo.reason ? `（${escapeHtml(String(switchInfo.reason).slice(0, 60))}）` : ''
       const nextText = switchInfo.next
-        ? `，正在切换到「${escapeHtml(switchInfo.next)}」…`
-        : '，没有更多候选模型…'
-      rows.push(`<div class="wait-head wait-switch">模型「${escapeHtml(switchInfo.failed || '')}」调用失败${reason}${nextText}</div>`)
-      rows.push(`<div class="wait-timer">已等待 ${totalWait} 秒</div>`)
+        ? ` → 切到「${escapeHtml(switchInfo.next)}」…`
+        : '，已无候选'
+      rows.push(`<div class="wait-head wait-switch">「${escapeHtml(switchInfo.failed || '')}」失败${reason}${nextText}<span class="wait-timer"> · 已等 ${totalWait} 秒</span></div>`)
     } else if (attemptInfo) {
       const multi = planInfo && Array.isArray(planInfo.candidates) && planInfo.candidates.length > 1
-      const limitSec = Math.max(1, Math.round((planInfo && planInfo.firstTimeoutMs ? planInfo.firstTimeoutMs : 60000) / 1000))
-      const posText = multi ? `第 ${attemptInfo.index}/${attemptInfo.total} 个，首段最多等 ${limitSec} 秒` : `首段最多等 ${limitSec} 秒`
+      const pos = multi ? `第 ${attemptInfo.index}/${attemptInfo.total} 个 · ` : ''
       const cur = Math.max(0, Math.round((now - attemptInfo.startedAt) / 1000))
-      rows.push(`<div class="wait-head">正在等待模型「${escapeHtml(attemptInfo.model)}」响应（${posText}）</div>`)
-      rows.push(`<div class="wait-timer">已等待 ${totalWait} 秒（当前模型 ${cur} 秒）</div>`)
+      rows.push(`<div class="wait-head">等待「${escapeHtml(attemptInfo.model)}」响应 · ${pos}已等 ${totalWait} 秒<span class="wait-sub">（本模型 ${cur} 秒）</span></div>`)
     } else {
-      rows.push(`<div class="wait-head">正在准备请求…</div>`)
-      rows.push(`<div class="wait-timer">已等待 ${totalWait} 秒</div>`)
+      rows.push(`<div class="wait-head">准备请求…<span class="wait-timer">已等 ${totalWait} 秒</span></div>`)
     }
     if (planInfo && Array.isArray(planInfo.candidates) && planInfo.candidates.length) {
       const curId = attemptInfo && !switchInfo ? attemptInfo.modelId : ''
       const queue = planInfo.candidates.map((c, i) => {
         if (failedReasons[i] !== undefined) {
-          return `<span class="wait-failed">${escapeHtml(c.name)}（失败：${escapeHtml(failedReasons[i])}）</span>`
+          const why = String(failedReasons[i]).replace(/（失败）/g, '').slice(0, 40)
+          return `<span class="wait-failed" title="${escapeHtml(failedReasons[i])}">${escapeHtml(c.name)}（${escapeHtml(why)}）</span>`
         }
         if (curId && c.id === curId) return `<b class="wait-cur">${escapeHtml(c.name)}</b>`
         return escapeHtml(c.name)
       }).join(' <span class="wait-arrow">→</span> ')
-      rows.push(`<div class="wait-queue">尝试顺序：${queue}</div>`)
+      rows.push(`<div class="wait-queue">顺序：${queue}</div>`)
     }
     if (planInfo && Array.isArray(planInfo.skipped) && planInfo.skipped.length) {
       const skipped = planInfo.skipped.map((sk) =>
-        `${escapeHtml(sk.name)}（${sk.reason === 'cooling' ? `冷却中，剩 ${fmtCountdown(sk.remainingMs || 0)}` : '已禁用'}）`
+        `${escapeHtml(sk.name)}（${sk.reason === 'cooling' ? `冷却剩 ${fmtCountdown(sk.remainingMs || 0)}` : '已禁用'}）`
       ).join('、')
-      rows.push(`<div class="wait-skipped">已跳过：${skipped}</div>`)
-    }
-    if (planInfo && Array.isArray(planInfo.candidates) && planInfo.candidates.length > 1) {
-      rows.push(`<div class="wait-note">失败的模型会进入冷却并自动切换下一个；单个模型最多等待首段响应约 ${Math.round((planInfo.firstTimeoutMs || 60000) / 1000)} 秒</div>`)
+      rows.push(`<div class="wait-skipped">跳过：${skipped}</div>`)
     }
     contentEl.innerHTML = `<div class="wait-box">${rows.join('')}</div>`
     scrollBottom()
