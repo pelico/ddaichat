@@ -329,37 +329,29 @@ function buildListCandidates(
     const rest = aig[2].replace(/^\/+|\/+$/g, '')
     const provider = (rest.split('/')[0] || '').toLowerCase()
 
-    // 统一接口 /compat：没有 /models，按模型前缀或 Google Key 回退到 Google 官方列表
+    // 统一接口 /compat：先探测它自己的 /models，不行再按模型前缀或 Google Key 回退到 Google 官方列表
     if (provider === 'compat') {
+      candidates.push({ url: `${gwRoot}/compat/v1/models`, headers: { Authorization: `Bearer ${key}` }, source: '' })
       const hintProvider = modelHint.includes('/') ? modelHint.split('/')[0].toLowerCase() : ''
-      if (hintProvider === 'google-ai-studio' || isGoogleKey || protocol === 'gemini') {
-        if (isGoogleKey) {
-          candidates.push({
-            url: GOOGLE_LIST_URL,
-            headers: { 'x-goog-api-key': key },
-            source: 'Google 官方接口（compat 网关不支持列模型）',
-          })
-        }
-        return {
-          candidates,
-          hintOnly: candidates.length
-            ? undefined
-            : 'Cloudflare AI Gateway 的 /compat 统一接口不提供模型列表，且当前 Key 不是 AIza 开头的 Google Key，无法回退官方列表；请手动填写模型 ID（格式：google-ai-studio/gemini-2.5-flash）',
-        }
+      if ((hintProvider === 'google-ai-studio' || isGoogleKey || protocol === 'gemini') && isGoogleKey) {
+        candidates.push({
+          url: GOOGLE_LIST_URL,
+          headers: { 'x-goog-api-key': key },
+          source: 'Google 官方接口（compat 网关不支持列模型）',
+        })
       }
-      return {
-        candidates: [],
-        hintOnly: 'Cloudflare AI Gateway 的 /compat 统一接口不提供模型列表，请手动填写模型 ID（格式：{provider}/{model}，如 google-ai-studio/gemini-2.5-flash）',
-      }
+      return { candidates }
     }
 
-    // Google AI Studio 网关：依次试 v1beta 原生、v1 原生、OpenAI 兼容列表；不行再用 Google Key 回退官方列表
+    // Google AI Studio 网关：优先试已被验证可用的 OpenAI 兼容列表（注意 GET 不能带 Content-Type），
+    // 再试 v1beta / v1 原生列表；不行再用 Google Key 回退 Google 官方列表
     if (provider === 'google-ai-studio') {
       const gwBase = `${gwRoot}/google-ai-studio`
       candidates.push(
+        { url: `${gwBase}/v1beta/openai/models`, headers: { Authorization: `Bearer ${key}` }, source: '' },
         { url: `${gwBase}/v1beta/models?pageSize=1000`, headers: { 'x-goog-api-key': key }, source: '' },
-        { url: `${gwBase}/v1/models?pageSize=1000`, headers: { 'x-goog-api-key': key }, source: '' },
-        { url: `${gwBase}/v1beta/openai/models`, headers: { Authorization: `Bearer ${key}` }, source: '' }
+        { url: `${gwBase}/v1beta/models?pageSize=1000`, headers: { Authorization: `Bearer ${key}` }, source: '' },
+        { url: `${gwBase}/v1/models?pageSize=1000`, headers: { 'x-goog-api-key': key }, source: '' }
       )
       if (isGoogleKey) {
         candidates.push({
@@ -390,7 +382,10 @@ function buildListCandidates(
     const rootNoVer = b.replace(/\/(v1beta|v1)$/i, '')
     candidates.push(
       { url: `${rootNoVer}/v1beta/models?pageSize=1000`, headers: { 'x-goog-api-key': key }, source: '' },
-      { url: `${rootNoVer}/v1/models?pageSize=1000`, headers: { 'x-goog-api-key': key }, source: '' }
+      // 部分第三方中转只认 Bearer 认证，补一组同样的路径
+      { url: `${rootNoVer}/v1beta/models?pageSize=1000`, headers: { Authorization: `Bearer ${key}` }, source: '' },
+      { url: `${rootNoVer}/v1/models?pageSize=1000`, headers: { 'x-goog-api-key': key }, source: '' },
+      { url: `${rootNoVer}/v1/models`, headers: { Authorization: `Bearer ${key}` }, source: '' }
     )
     return { candidates }
   }
@@ -411,27 +406,37 @@ function buildListCandidates(
   return { candidates }
 }
 
-// 兼容 OpenAI（data[].id）、Gemini 原生（models[].name）及网关包装（result[]）等返回结构
+// 兼容 OpenAI（data[].id）、Gemini 原生（models[].name）及网关包装（result[] / result.data[]）等返回结构
 function extractModelNames(json: unknown): string[] {
   const out = new Set<string>()
-  const push = (v: unknown) => {
-    if (typeof v === 'string') {
-      const id = v.trim().replace(/^models\//, '')
-      if (id) out.add(id)
-    } else if (v && typeof v === 'object') {
-      const o = v as Record<string, unknown>
-      push(o.id ?? o.name ?? o.model ?? '')
+  const add = (v: unknown) => {
+    if (typeof v !== 'string') return
+    const id = v.trim().replace(/^models\//, '')
+    if (id) out.add(id)
+  }
+  const visit = (node: unknown, depth: number) => {
+    if (depth > 5 || node == null) return
+    if (Array.isArray(node)) {
+      for (const item of node) {
+        if (typeof item === 'string') {
+          add(item)
+        } else if (item && typeof item === 'object') {
+          const o = item as Record<string, unknown>
+          const idVal = o.id ?? o.model ?? o.name
+          if (typeof idVal === 'string') add(idVal)
+          else visit(o, depth + 1)
+        }
+      }
+      return
+    }
+    if (typeof node === 'object') {
+      const obj = node as Record<string, unknown>
+      for (const field of ['models', 'data', 'result', 'list']) {
+        if (field in obj) visit(obj[field], depth + 1)
+      }
     }
   }
-  if (Array.isArray(json)) {
-    for (const item of json) push(item)
-  } else if (json && typeof json === 'object') {
-    const obj = json as Record<string, unknown>
-    for (const field of ['models', 'data', 'result', 'list']) {
-      const arr = obj[field]
-      if (Array.isArray(arr)) for (const item of arr) push(item)
-    }
-  }
+  visit(json, 0)
   return Array.from(out)
 }
 

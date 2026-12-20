@@ -79,8 +79,9 @@ Pages 项目 → **Settings → Custom domains** → 添加你已经拥有的域
 - **新增模型**：勾选多个模型（可「全选」/「清空」），点保存后一次性全部添加。每个模型的显示名称为「填写的显示名称 · 模型 ID」，优先级从填写的起点按勾选顺序自动递增（如 10、20、30、40），其余配置（接口、Key、上下文、温度等）共用。
 - **编辑模型**：列表为单选，勾选后自动填入模型 ID，保存仍只更新当前模型。
 - OpenAI 兼容接口：调用 `GET {base_url}/models`
-- Gemini 原生：调用 `GET {base_url}/v1beta/models`
-- Cloudflare AI Gateway：自动识别 `gateway.ai.cloudflare.com` 地址，依次尝试对应网关和厂商的列表接口；若网关不支持列模型且 Key 是 `AIza` 开头的 Google Key，会自动回退到 Google 官方列表（只取模型名录，对话仍走你的网关）
+- Gemini 原生：依次尝试 `GET {base_url}/v1beta/models`、`{base_url}/v1/models`，并同时兼容 `x-goog-api-key` 与 `Authorization: Bearer` 两种认证（适配第三方中转）
+- Cloudflare AI Gateway：自动识别 `gateway.ai.cloudflare.com` 地址；`/google-ai-studio` 优先请求 `.../v1beta/openai/models`（GET 不带 `Content-Type`），再试 `v1beta` / `v1` 原生列表；`/compat` 先探测 `.../compat/v1/models`；若 Key 是 `AIza` 开头的 Google Key，最后自动回退到 Google 官方列表（只取模型名录，对话仍走你的网关）
+- 返回结构兼容 OpenAI `data[].id`、Gemini `models[].name`，以及网关包装的 `result[]` / `result.data[]` 等嵌套形态
 
 如果拉取失败，提示会带上尝试过的地址与上游返回的错误；仍可手动填写模型 ID 走单条添加。
 
