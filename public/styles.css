@@ -211,6 +211,15 @@ a { color: var(--accent-2); }
 .preset-row { display: flex; }
 .preset-btn { background: var(--surface-2); border: 1px solid var(--border); border-radius: 8px; padding: 8px 12px; font-size: 13px; color: var(--accent-2); }
 .preset-btn:hover { border-color: var(--accent); }
+.fetch-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.fetch-btn { background: var(--surface-2); border: 1px solid var(--accent); color: var(--accent-2); border-radius: 8px; padding: 9px 14px; font-size: 13px; white-space: nowrap; }
+.fetch-btn:hover { background: var(--accent); color: #fff; }
+.fetch-btn:disabled { opacity: .5; cursor: not-allowed; border-color: var(--border); color: var(--text-dim); }
+.fetch-hint { font-size: 12px; color: var(--text-dim); }
+.fetch-hint.ok { color: var(--success); }
+.fetch-hint.err { color: var(--danger); }
+#f-modellist { background: var(--bg); border: 1px solid var(--border); border-radius: 9px; padding: 10px 12px; color: var(--text); outline: none; width: 100%; }
+#f-modellist:focus { border-color: var(--accent); }
 .modal-msg { font-size: 13px; min-height: 18px; color: var(--text-dim); }
 .modal-msg.ok { color: var(--success); }
 .modal-msg.err { color: var(--danger); }

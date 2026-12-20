@@ -390,6 +390,11 @@ function openModal(model) {
   $('f-modelid').value = model?.model_id || ''
   $('f-key').value = ''
   $('f-key').placeholder = model ? '留空表示不修改' : 'API Key'
+  // 重置模型列表选择区
+  $('f-modellist').innerHTML = '<option value="">— 请选择 —</option>'
+  $('f-modellist-wrap').classList.add('hidden')
+  $('fetch-hint').textContent = model ? '编辑时可直接拉取，Key 留空则用已保存的' : '填好接口地址和 Key 后点击拉取'
+  $('fetch-hint').className = 'fetch-hint'
   $('f-priority').value = model?.priority ?? 100
   $('f-context').value = model?.max_context ?? 20
   $('f-temp').value = model?.temperature ?? 0.7
@@ -410,6 +415,72 @@ document.querySelector('[data-preset="gemini"]').addEventListener('click', () =>
   $('f-modelid').value = 'gemini-2.5-flash'
   $('modal-msg').textContent = '已填入 Google AI Studio 兼容配置，填入 API Key 即可'
   $('modal-msg').className = 'modal-msg ok'
+})
+
+// 拉取上游模型列表
+$('fetch-models-btn').addEventListener('click', async () => {
+  const btn = $('fetch-models-btn')
+  const hint = $('fetch-hint')
+  const base = $('f-base').value.trim()
+  const key = $('f-key').value.trim()
+  if (!base) {
+    hint.textContent = '请先填写接口地址'
+    hint.className = 'fetch-hint err'
+    return
+  }
+  if (!key && !editingId) {
+    hint.textContent = '请先填写 API Key'
+    hint.className = 'fetch-hint err'
+    return
+  }
+  btn.disabled = true
+  btn.textContent = '拉取中…'
+  hint.textContent = '正在连接上游…'
+  hint.className = 'fetch-hint'
+  try {
+    const res = await api('/api/models/fetch-list', {
+      method: 'POST',
+      body: JSON.stringify({
+        base_url: base,
+        protocol: $('f-protocol').value,
+        api_key: key,
+        model_id: editingId || '',
+      }),
+    })
+    if (!res.ok || !res.data.ok) {
+      hint.textContent = '拉取失败：' + (res.data.message || res.data.error || '未知错误')
+      hint.className = 'fetch-hint err'
+      return
+    }
+    const list = res.data.models || []
+    const sel = $('f-modellist')
+    sel.innerHTML = '<option value="">— 请选择 —</option>'
+    for (const m of list) {
+      const opt = document.createElement('option')
+      opt.value = m
+      opt.textContent = m
+      sel.appendChild(opt)
+    }
+    $('f-modellist-wrap').classList.remove('hidden')
+    hint.textContent = `✓ ${res.data.message}，请在下拉框中选择`
+    hint.className = 'fetch-hint ok'
+  } catch (e) {
+    hint.textContent = '拉取失败：' + e.message
+    hint.className = 'fetch-hint err'
+  } finally {
+    btn.disabled = false
+    btn.textContent = '获取模型列表'
+  }
+})
+
+// 选择模型后自动填入模型 ID 和显示名称
+$('f-modellist').addEventListener('change', (e) => {
+  const val = e.target.value
+  if (!val) return
+  $('f-modelid').value = val
+  if (!$('f-name').value.trim()) $('f-name').value = val
+  $('modal-msg').textContent = ''
+  $('modal-msg').className = 'modal-msg'
 })
 
 function collectForm() {

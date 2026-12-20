@@ -128,8 +128,15 @@
           </select>
         </label>
         <label>接口地址 base URL<input id="f-base" placeholder="https://generativelanguage.googleapis.com/v1beta/openai/"></label>
-        <label>模型 ID<input id="f-modelid" placeholder="gemini-2.5-flash"></label>
         <label>API Key<input id="f-key" type="password" placeholder="编辑时留空表示不修改"></label>
+        <div class="fetch-row">
+          <button class="fetch-btn" id="fetch-models-btn">获取模型列表</button>
+          <span class="fetch-hint" id="fetch-hint">填好接口地址和 Key 后点击拉取</span>
+        </div>
+        <label class="hidden" id="f-modellist-wrap">从列表选择
+          <select id="f-modellist"><option value="">— 请选择 —</option></select>
+        </label>
+        <label>模型 ID<input id="f-modelid" placeholder="也可手动填写，如 gemini-2.5-flash"></label>
         <div class="form-row">
           <label>优先级<input id="f-priority" type="number" value="100"></label>
           <label>上下文条数<input id="f-context" type="number" value="20"></label>

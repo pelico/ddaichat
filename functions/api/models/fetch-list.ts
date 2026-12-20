@@ -1,0 +1,34 @@
+import { json } from '../../../lib/auth'
+import { getModel } from '../../../lib/db'
+import { fetchModelList } from '../../../lib/upstream'
+import type { Env } from '../../../lib/types'
+
+// POST /api/models/fetch-list - 拉取上游可用模型列表
+// body: { base_url, protocol, api_key, model_id? }
+// 若传 model_id（已保存模型）且 api_key 为空，则使用库中已解密的 key
+export const onRequestPost: PagesFunction<Env> = async ({ request, env }) => {
+  let body: Record<string, unknown>
+  try {
+    body = await request.json()
+  } catch {
+    return json({ error: '请求格式错误' }, 400)
+  }
+
+  let baseUrl = String(body.base_url ?? '').trim()
+  const protocol = body.protocol === 'gemini' ? 'gemini' : 'openai'
+  let apiKey = String(body.api_key ?? '').trim()
+  const savedId = String(body.model_id ?? '').trim()
+
+  if (!baseUrl && savedId) {
+    const saved = await getModel(env, savedId)
+    if (!saved) return json({ error: '模型不存在' }, 404)
+    baseUrl = saved.base_url
+    apiKey = apiKey || saved.api_key
+  }
+
+  if (!baseUrl) return json({ error: '请先填写接口地址' }, 400)
+  if (!apiKey) return json({ error: '请先填写 API Key' }, 400)
+
+  const result = await fetchModelList(baseUrl, protocol, apiKey)
+  return json(result, result.ok ? 200 : 400)
+}

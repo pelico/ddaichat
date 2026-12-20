@@ -255,6 +255,67 @@ export function streamChat(
   })
 }
 
+// 拉取上游可用模型列表（供设置页选择）
+export async function fetchModelList(
+  baseUrl: string,
+  protocol: PublicModel['protocol'],
+  apiKey: string
+): Promise<{ ok: boolean; models: string[]; message: string }> {
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), 20_000)
+  try {
+    if (protocol === 'gemini') {
+      let base = normalizeBase(baseUrl)
+      if (!/\/v1beta$/.test(base) && !/v1beta\//.test(base)) base = `${base}/v1beta`
+      const url = `${base}/models`
+      const resp = await fetch(url, {
+        method: 'GET',
+        headers: { 'x-goog-api-key': apiKey },
+        signal: controller.signal,
+      })
+      if (!resp.ok) {
+        const body = await resp.text().catch(() => '')
+        return { ok: false, models: [], message: `HTTP ${resp.status} ${body.slice(0, 200)}` }
+      }
+      const json = await resp.json()
+      const models = (json?.models || [])
+        .map((m: { name?: string }) => (m.name || '').replace(/^models\//, ''))
+        .filter(Boolean)
+        .sort()
+      return models.length
+        ? { ok: true, models, message: `找到 ${models.length} 个模型` }
+        : { ok: false, models: [], message: '接口返回为空，请检查 Key 与接口地址' }
+    }
+
+    // OpenAI 兼容（含 Google AI Studio /v1beta/openai/）
+    let base = normalizeBase(baseUrl)
+    // 去掉可能已拼上的 /chat/completions
+    base = base.replace(/\/chat\/completions$/, '')
+    const url = `${base}/models`
+    const resp = await fetch(url, {
+      method: 'GET',
+      headers: { Authorization: `Bearer ${apiKey}` },
+      signal: controller.signal,
+    })
+    if (!resp.ok) {
+      const body = await resp.text().catch(() => '')
+      return { ok: false, models: [], message: `HTTP ${resp.status} ${body.slice(0, 200)}` }
+    }
+    const json = await resp.json()
+    const models = (json?.data || [])
+      .map((m: { id?: string }) => (m.id || '').trim())
+      .filter(Boolean)
+      .sort()
+    return models.length
+      ? { ok: true, models, message: `找到 ${models.length} 个模型` }
+      : { ok: false, models: [], message: '接口返回为空，请检查 Key 与接口地址' }
+  } catch (e) {
+    return { ok: false, models: [], message: e instanceof Error ? e.message : String(e) }
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
 // 供设置页测试模型连通性（非流式）
 export async function testModel(env: Env, model: PublicModel): Promise<{ ok: boolean; message: string }> {
   const prepared = buildRequest(model, [
