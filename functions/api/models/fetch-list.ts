@@ -19,11 +19,12 @@ export const onRequestPost: PagesFunction<Env> = async ({ request, env }) => {
   let apiKey = String(body.api_key ?? '').trim()
   const savedId = String(body.model_id ?? '').trim()
 
-  if (!baseUrl && savedId) {
+  // 编辑模式：接口地址或 Key 只要有一个留空，就回退到库中已保存的值
+  if (savedId && (!baseUrl || !apiKey)) {
     const saved = await getModel(env, savedId)
     if (!saved) return json({ error: '模型不存在' }, 404)
-    baseUrl = saved.base_url
-    apiKey = apiKey || saved.api_key
+    if (!baseUrl) baseUrl = saved.base_url
+    if (!apiKey) apiKey = saved.api_key
   }
 
   if (!baseUrl) return json({ error: '请先填写接口地址' }, 400)

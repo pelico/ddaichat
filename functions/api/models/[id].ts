@@ -20,15 +20,22 @@ export const onRequestPut: Ctx = async ({ request, env, params }) => {
   const name = String(body.name ?? existing.name).trim()
   const base_url = String(body.base_url ?? existing.base_url).trim()
   const model_id = String(body.model_id ?? existing.model_id).trim()
+  if (!name || !base_url || !model_id) {
+    return json({ error: '名称、接口地址和模型 ID 必填' }, 400)
+  }
   const protocol = body.protocol === 'gemini' ? 'gemini' : (body.protocol === 'openai' ? 'openai' : existing.protocol)
   // api_key 留空表示不修改
   const newKey = String(body.api_key ?? '').trim()
   const enc = newKey ? await encryptSecret(newKey, env.APP_SECRET) : null
 
-  const priority = Number(body.priority ?? existing.priority)
+  const num = (v: unknown, fallback: number) => {
+    const n = Number(v)
+    return Number.isFinite(n) ? n : fallback
+  }
+  const priority = Math.trunc(num(body.priority, existing.priority))
   const enabled = body.enabled === undefined ? existing.enabled : (body.enabled ? 1 : 0)
-  const max_context = Number(body.max_context ?? existing.max_context)
-  const temperature = Number(body.temperature ?? existing.temperature)
+  const max_context = Math.max(1, Math.trunc(num(body.max_context, existing.max_context)))
+  const temperature = Math.min(2, Math.max(0, num(body.temperature, existing.temperature)))
   const supports_stream = body.supports_stream === undefined ? existing.supports_stream : (body.supports_stream ? 1 : 0)
 
   if (enc !== null) {

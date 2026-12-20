@@ -26,16 +26,20 @@ function buildRequest(model: PublicModel, messages: ChatMessage[], stream: boole
     let base = normalizeBase(model.base_url)
     if (!/\/v1beta$/.test(base) && !/v1beta\//.test(base)) base = `${base}/v1beta`
     const action = stream ? 'streamGenerateContent' : 'generateContent'
-    const url = `${base}/models/${encodeURIComponent(model.model_id)}:${action}?alt=sse`
+    // 仅流式接口支持 alt=sse；非流式 generateContent 直接返回 JSON
+    const url = `${base}/models/${encodeURIComponent(model.model_id)}:${action}${stream ? '?alt=sse' : ''}`
     const systemParts = messages
       .filter((m) => m.role === 'system')
       .map((m) => ({ text: m.content }))
-    const contents = messages
-      .filter((m) => m.role !== 'system')
-      .map((m) => ({
-        role: m.role === 'assistant' ? 'model' : 'user',
-        parts: [{ text: m.content }],
-      }))
+    // 合并相邻同角色消息（Gemini 要求 user/model 交替，连续 user 可能被拒绝）
+    const contents: { role: string; parts: { text: string }[] }[] = []
+    for (const m of messages) {
+      if (m.role === 'system') continue
+      const role = m.role === 'assistant' ? 'model' : 'user'
+      const last = contents[contents.length - 1]
+      if (last && last.role === role) last.parts.push({ text: m.content })
+      else contents.push({ role, parts: [{ text: m.content }] })
+    }
     const body: Record<string, unknown> = {
       contents,
       generationConfig: { temperature: model.temperature },
@@ -233,14 +237,17 @@ export function streamChat(
         })
 
         if (result.ok) {
-          await markSuccess(env, model)
-          if (hooks.onFinish) await hooks.onFinish(model.name, result.text)
+          // DB 状态写入失败不应中断已生成的回复
+          try { await markSuccess(env, model) } catch (e) { console.error('markSuccess failed', e) }
+          try {
+            if (hooks.onFinish) await hooks.onFinish(model.name, result.text)
+          } catch (e) { console.error('onFinish failed', e) }
           ctrl.enqueue(encoder.encode(sseEvent('done', { model: model.name })))
           ctrl.close()
           return
         }
 
-        await markFailure(env, model, result.reason)
+        try { await markFailure(env, model, result.reason) } catch (e) { console.error('markFailure failed', e) }
         if (result.partial) {
           ctrl.enqueue(encoder.encode(sseEvent('error', { message: `模型「${model.name}」输出中断：${result.reason}` })))
           ctrl.close()

@@ -26,6 +26,11 @@ async function api(path, options = {}) {
   })
   let data = {}
   try { data = await resp.json() } catch { /* ignore */ }
+  // 会话过期：业务接口返回 401 时切回登录页
+  if (resp.status === 401 && !path.startsWith('/api/auth/')) {
+    $('app').classList.add('hidden')
+    $('login-view').classList.remove('hidden')
+  }
   return { ok: resp.ok, status: resp.status, data }
 }
 
@@ -36,9 +41,11 @@ function escapeHtml(s) {
 }
 
 function md(text) {
-  if (typeof marked === 'undefined') return escapeHtml(text)
-  const raw = marked.parse(text || '', { breaks: true, gfm: true })
-  return typeof DOMPurify !== 'undefined' ? DOMPurify.sanitize(raw) : raw
+  // 任一库加载失败都退回纯文本，避免未净化 HTML 直接插入
+  if (typeof marked === 'undefined' || typeof DOMPurify === 'undefined') {
+    return escapeHtml(text || '').replace(/\n/g, '<br>')
+  }
+  return DOMPurify.sanitize(marked.parse(text || '', { breaks: true, gfm: true }))
 }
 
 /* ---------- 登录 ---------- */
@@ -234,6 +241,7 @@ async function send() {
   const nameEl = contentEl.parentElement.querySelector('.msg-name')
   let full = ''
   let gotMeta = false
+  let gotError = false
 
   const controller = new AbortController()
   state.abort = controller
@@ -286,14 +294,19 @@ async function send() {
         } else if (event === 'done') {
           if (!gotMeta) nameEl.innerHTML = `助手 <span class="msg-model">· ${escapeHtml(data.model)}</span>`
         } else if (event === 'error') {
+          gotError = true
           contentEl.classList.remove('cursor-blink')
-          contentEl.innerHTML = `<span style="color:var(--danger)">${escapeHtml(data.message || '出错了')}</span>`
+          const errMsg = escapeHtml(data.message || '出错了')
+          // 已输出部分内容时保留原文、错误追加在末尾；否则只显示错误原因
+          contentEl.innerHTML = full
+            ? md(full) + `<div class="msg-error">${errMsg}</div>`
+            : `<span style="color:var(--danger)">${errMsg}</span>`
           toast(data.message || '调用失败')
         }
       }
     }
     contentEl.classList.remove('cursor-blink')
-    if (!full) contentEl.innerHTML = '<span style="color:var(--text-dim)">（无回复内容）</span>'
+    if (!full && !gotError) contentEl.innerHTML = '<span style="color:var(--text-dim)">（无回复内容）</span>'
   } catch (e) {
     contentEl.classList.remove('cursor-blink')
     if (e.name !== 'AbortError') {

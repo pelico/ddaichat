@@ -80,30 +80,25 @@ export async function verifySession(token: string, secret: string): Promise<{ ex
   }
 }
 
-// 密码用 SHA-256 加盐摘要后与 APP_PASSWORD 比较；APP_PASSWORD 存明文或 sha256:<hex> 均可
+// 密码校验：APP_PASSWORD 可存明文，或 sha256:<64位hex> 形式；均使用等长比较
 export async function checkPassword(input: string, stored: string): Promise<boolean> {
   if (!stored) return false
-  let expected = stored
-  let salt = ''
   if (stored.startsWith('sha256:')) {
-    expected = stored.slice(7)
-    salt = ''
+    const expected = stored.slice(7).toLowerCase()
+    if (!/^[0-9a-f]{64}$/.test(expected)) return false
+    const digest = await crypto.subtle.digest('SHA-256', textEncoder.encode(input))
+    const hex = bytesToHex(new Uint8Array(digest))
+    let diff = 0
+    for (let i = 0; i < 64; i++) diff |= hex.charCodeAt(i) ^ expected.charCodeAt(i)
+    return diff === 0
   }
-  const digest = await crypto.subtle.digest('SHA-256', textEncoder.encode(salt + input))
-  const hex = bytesToHex(new Uint8Array(digest))
-  if (expected.length === 64 && /^[0-9a-f]{64}$/i.test(expected)) {
-    return hex === expected.toLowerCase()
-  }
-  // 明文存储：恒定时间比较
-  if (expected.length !== input.length) return false
+  // 明文存储：按字节等长比较，避免长度不同时提前返回
+  const a = textEncoder.encode(input)
+  const b = textEncoder.encode(stored)
+  if (a.length !== b.length) return false
   let diff = 0
-  for (let i = 0; i < input.length; i++) diff |= input.charCodeAt(i) ^ expected.charCodeAt(i)
+  for (let i = 0; i < a.length; i++) diff |= a[i] ^ b[i]
   return diff === 0
-}
-
-export function passwordToHash(password: string): string {
-  // 同步占位，实际在服务端用 checkPassword 的明文分支；此处仅前端提示用不到
-  return password
 }
 
 // 生成随机 id

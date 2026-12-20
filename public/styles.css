@@ -139,6 +139,7 @@ a { color: var(--accent-2); }
 .msg-content th, .msg-content td { border: 1px solid var(--border); padding: 6px 10px; }
 .msg-content a { color: var(--accent-2); }
 .cursor-blink::after { content: ''; display: inline-block; width: 7px; height: 15px; background: var(--accent-2); vertical-align: text-bottom; margin-left: 2px; animation: blink 1s steps(2) infinite; }
+.msg-error { color: var(--danger); margin-top: 8px; font-size: 13px; }
 @keyframes blink { 50% { opacity: 0; } }
 
 /* ---------- 输入 ---------- */

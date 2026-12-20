@@ -20,6 +20,17 @@ export const onRequestPost: PagesFunction<Env> = async ({ request, env }) => {
 
   if (!content) return json({ error: '消息不能为空' }, 400)
 
+  // 先校验模型可用性，避免校验失败时留下空会话或孤儿消息
+  const allModels = await getModels(env, true)
+  if (!allModels.length) return json({ error: '尚未配置任何启用的模型，请先在设置页添加模型' }, 400)
+
+  let candidates: PublicModel[] = allModels
+  if (requestedModel !== 'auto') {
+    const picked = allModels.find((m) => m.id === requestedModel)
+    if (!picked) return json({ error: '指定的模型不存在或已禁用' }, 400)
+    candidates = [picked]
+  }
+
   // 新建会话（首次消息时）
   if (!conversationId) {
     conversationId = newId()
@@ -40,16 +51,6 @@ export const onRequestPost: PagesFunction<Env> = async ({ request, env }) => {
   ).bind(newId(), conversationId, 'user', content, '', now).run()
 
   // 组装上下文：取该会话最近 max_context 条，按时间正序（当前 max_context 取全局最大或按选中模型）
-  const allModels = await getModels(env, true)
-  if (!allModels.length) return json({ error: '尚未配置任何启用的模型，请先在设置页添加模型' }, 400)
-
-  let candidates: PublicModel[] = allModels
-  if (requestedModel !== 'auto') {
-    const picked = allModels.find((m) => m.id === requestedModel)
-    if (!picked) return json({ error: '指定的模型不存在或已禁用' }, 400)
-    candidates = [picked]
-  }
-
   const maxContext = requestedModel === 'auto'
     ? Math.max(...candidates.map((m) => m.max_context), 10)
     : candidates[0].max_context
