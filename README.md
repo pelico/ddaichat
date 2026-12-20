@@ -42,8 +42,12 @@ database_id = "填你的数据库ID"
 
 Dashboard → **Workers & Pages → Create → Pages → Connect to Git**，选择本仓库。
 
+- Framework preset：**None**
 - Build command：**留空**（纯静态，无构建）
 - Build output directory：`public`
+- **Deploy command：不要填 / 保持默认**。Pages 的 GitHub 集成会自动部署静态资源与 Functions，不需要也不应该手动执行 `npx wrangler deploy`。
+
+> ⚠️ 常见错误：如果构建日志出现 `Executing user deploy command: npx wrangler deploy` 并报 `Missing entry-point to Worker script`，说明项目被建成了 **Workers** 或填写了 Deploy command。请删除该项目，重新用 **Pages → Connect to Git** 创建，不填 Deploy command。本项目是 Pages 结构（`public/` + `functions/`），不是 Worker 脚本项目。
 
 ### 3. 配置 Secret（环境变量）
 
