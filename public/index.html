@@ -133,9 +133,17 @@
           <button class="fetch-btn" id="fetch-models-btn">获取模型列表</button>
           <span class="fetch-hint" id="fetch-hint">填好接口地址和 Key 后点击拉取</span>
         </div>
-        <label class="hidden" id="f-modellist-wrap">从列表选择
-          <select id="f-modellist"><option value="">— 请选择 —</option></select>
-        </label>
+        <div class="hidden" id="f-modellist-wrap">
+          <div class="modellist-head">
+            <span>从列表选择（可多选）</span>
+            <span class="modellist-actions">
+              <button type="button" class="modellist-action" id="modellist-all">全选</button>
+              <button type="button" class="modellist-action" id="modellist-none">清空</button>
+            </span>
+          </div>
+          <div class="modellist" id="f-modellist"></div>
+          <div class="modellist-count" id="modellist-count">已选 0 个</div>
+        </div>
         <label>模型 ID<input id="f-modelid" placeholder="也可手动填写，如 gemini-2.5-flash"></label>
         <div class="form-row">
           <label>优先级<input id="f-priority" type="number" value="100"></label>

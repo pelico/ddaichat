@@ -391,8 +391,9 @@ function openModal(model) {
   $('f-key').value = ''
   $('f-key').placeholder = model ? '留空表示不修改' : 'API Key'
   // 重置模型列表选择区
-  $('f-modellist').innerHTML = '<option value="">— 请选择 —</option>'
+  $('f-modellist').innerHTML = ''
   $('f-modellist-wrap').classList.add('hidden')
+  updateModelListCount()
   $('fetch-hint').textContent = model ? '编辑时可直接拉取，Key 留空则用已保存的' : '填好接口地址和 Key 后点击拉取'
   $('fetch-hint').className = 'fetch-hint'
   $('f-priority').value = model?.priority ?? 100
@@ -453,16 +454,33 @@ $('fetch-models-btn').addEventListener('click', async () => {
       return
     }
     const list = res.data.models || []
-    const sel = $('f-modellist')
-    sel.innerHTML = '<option value="">— 请选择 —</option>'
+    const box = $('f-modellist')
+    box.innerHTML = ''
     for (const m of list) {
-      const opt = document.createElement('option')
-      opt.value = m
-      opt.textContent = m
-      sel.appendChild(opt)
+      const label = document.createElement('label')
+      label.className = 'model-opt'
+      const cb = document.createElement('input')
+      cb.type = 'checkbox'
+      cb.value = m
+      cb.checked = false
+      cb.addEventListener('change', () => {
+        // 编辑模式只允许选一个（单选语义），并自动填入模型 ID
+        if (editingId && cb.checked) {
+          box.querySelectorAll('input[type=checkbox]').forEach((o) => { if (o !== cb) o.checked = false })
+          $('f-modelid').value = m
+          if (!$('f-name').value.trim()) $('f-name').value = m
+        }
+        updateModelListCount()
+      })
+      const span = document.createElement('span')
+      span.textContent = m
+      label.appendChild(cb)
+      label.appendChild(span)
+      box.appendChild(label)
     }
     $('f-modellist-wrap').classList.remove('hidden')
-    hint.textContent = `✓ ${res.data.message}，请在下拉框中选择`
+    updateModelListCount()
+    hint.textContent = `✓ ${res.data.message}，可勾选多个一次性添加`
     hint.className = 'fetch-hint ok'
   } catch (e) {
     hint.textContent = '拉取失败：' + e.message
@@ -473,14 +491,28 @@ $('fetch-models-btn').addEventListener('click', async () => {
   }
 })
 
-// 选择模型后自动填入模型 ID 和显示名称
-$('f-modellist').addEventListener('change', (e) => {
-  const val = e.target.value
-  if (!val) return
-  $('f-modelid').value = val
-  if (!$('f-name').value.trim()) $('f-name').value = val
-  $('modal-msg').textContent = ''
-  $('modal-msg').className = 'modal-msg'
+// 模型列表：勾选计数 + 全选/清空
+function selectedModelIds() {
+  return Array.from($('f-modellist').querySelectorAll('input[type=checkbox]:checked')).map((el) => el.value)
+}
+function updateModelListCount() {
+  const n = selectedModelIds().length
+  $('modellist-count').textContent = n ? `已选 ${n} 个` : '已选 0 个'
+  $('modellist-count').className = 'modellist-count' + (n ? ' active' : '')
+}
+$('modellist-all').addEventListener('click', () => {
+  const boxes = $('f-modellist').querySelectorAll('input[type=checkbox]')
+  // 编辑模式只允许一个：全选退化为只选第一个
+  if (editingId && boxes.length) {
+    boxes.forEach((b, i) => { b.checked = i === 0 })
+  } else {
+    boxes.forEach((b) => { b.checked = true })
+  }
+  updateModelListCount()
+})
+$('modellist-none').addEventListener('click', () => {
+  $('f-modellist').querySelectorAll('input[type=checkbox]').forEach((b) => { b.checked = false })
+  updateModelListCount()
 })
 
 function collectForm() {
@@ -500,6 +532,46 @@ function collectForm() {
 
 $('modal-save').addEventListener('click', async () => {
   const data = collectForm()
+  const checked = selectedModelIds()
+
+  // 新增模式 + 勾选了模型 → 批量添加（用列表里的模型 ID，优先级从输入值起递增）
+  if (!editingId && checked.length) {
+    if (!data.base_url) {
+      $('modal-msg').textContent = '请填写接口地址'
+      $('modal-msg').className = 'modal-msg err'
+      return
+    }
+    if (!data.api_key) {
+      $('modal-msg').textContent = '请填写 API Key'
+      $('modal-msg').className = 'modal-msg err'
+      return
+    }
+    const batchBody = {
+      model_ids: checked,
+      base_url: data.base_url,
+      protocol: data.protocol,
+      api_key: data.api_key,
+      name_prefix: data.name, // 显示名称作为前缀，实际名称 = 前缀 · 模型ID
+      priority: data.priority,
+      max_context: data.max_context,
+      temperature: data.temperature,
+      enabled: data.enabled,
+      supports_stream: data.supports_stream,
+    }
+    const res = await api('/api/models/batch', { method: 'POST', body: JSON.stringify(batchBody) })
+    if (res.ok) {
+      toast(`已添加 ${res.data.count} 个模型`)
+      closeModal()
+      await loadModels()
+      renderModelCards()
+    } else {
+      $('modal-msg').textContent = res.data.error || '批量添加失败'
+      $('modal-msg').className = 'modal-msg err'
+    }
+    return
+  }
+
+  // 原有单条逻辑（编辑，或未勾选列表时手动填写）
   if (!data.name || !data.base_url || !data.model_id) {
     $('modal-msg').textContent = '名称、接口地址、模型 ID 必填'
     $('modal-msg').className = 'modal-msg err'
