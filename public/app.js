@@ -379,7 +379,7 @@ $('save-system-btn').addEventListener('click', () => {
 let editingId = null
 $('add-model-btn').addEventListener('click', () => openModal(null))
 $('modal-close').addEventListener('click', closeModal)
-$('modal').addEventListener('click', (e) => { if (e.target === $('modal')) closeModal() })
+$('model-modal').addEventListener('click', (e) => { if (e.target === $('model-modal')) closeModal() })
 
 function openModal(model) {
   editingId = model ? model.id : null
@@ -398,10 +398,10 @@ function openModal(model) {
   $('f-stream').checked = model ? !!model.supports_stream : true
   $('modal-msg').textContent = ''
   $('modal-msg').className = 'modal-msg'
-  $('modal').classList.remove('hidden')
+  $('model-modal').classList.remove('hidden')
 }
 
-function closeModal() { $('modal').classList.add('hidden') }
+function closeModal() { $('model-modal').classList.add('hidden') }
 $('f-temp').addEventListener('input', (e) => { $('f-temp-val').textContent = e.target.value })
 
 document.querySelector('[data-preset="gemini"]').addEventListener('click', () => {
