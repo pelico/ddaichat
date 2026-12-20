@@ -273,3 +273,7 @@ a { color: var(--accent-2); }
 @media (max-width: 400px) {
   .form-row, .toggles { grid-template-columns: 1fr; }
 }
+
+/* 版本号与缓存提示 */
+.login-version { font-size: 11px; color: var(--text-dim); opacity: .6; margin-top: 10px; }
+.settings-version { font-size: 12px; color: var(--text-dim); opacity: .7; margin-top: 4px; }

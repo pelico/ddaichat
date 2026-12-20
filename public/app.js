@@ -1,5 +1,6 @@
 'use strict'
 
+const APP_VERSION = 'v2026-12-21.1 (21ab2e7+)'
 const $ = (id) => document.getElementById(id)
 const state = {
   conversations: [],
@@ -9,6 +10,30 @@ const state = {
   streaming: false,
   abort: null,
 }
+let editingId = null
+
+// 安全绑定：单个元素缺失只警告，不中断后续绑定（避免缓存不一致时整页按钮失灵）
+function on(target, evt, fn) {
+  const el = typeof target === 'string' ? $(target) : target
+  if (!el) { console.warn('[ddaichat] 未找到元素，跳过事件绑定：', target, evt); return null }
+  el.addEventListener(evt, fn)
+  return el
+}
+
+function showVersion() {
+  const text = `版本 ${APP_VERSION}`
+  for (const id of ['login-version', 'settings-version']) {
+    const el = $(id)
+    if (el) el.textContent = text
+  }
+  console.log('[ddaichat]', text)
+}
+
+// 获取模型列表用事件委托：脚本在加载时即使有其它异常，这个按钮仍能响应
+document.addEventListener('click', (e) => {
+  const t = e.target
+  if (t && t.closest && t.closest('#fetch-models-btn')) handleFetchModelsClick()
+})
 
 function toast(msg) {
   const el = $('toast')
@@ -51,6 +76,7 @@ function md(text) {
 /* ---------- 登录 ---------- */
 async function init() {
   bindEvents()
+  showVersion()
   const { data } = await api('/api/auth/status')
   if (data.authenticated) {
     enterApp()
@@ -59,7 +85,7 @@ async function init() {
   }
 }
 
-$('login-form').addEventListener('submit', async (e) => {
+on('login-form', 'submit', async (e) => {
   e.preventDefault()
   const btn = $('login-btn')
   const err = $('login-error')
@@ -82,7 +108,7 @@ async function enterApp() {
   await Promise.all([loadModels(), loadConversations()])
 }
 
-$('logout-btn').addEventListener('click', async () => {
+on('logout-btn', 'click', async () => {
   await api('/api/auth/logout', { method: 'POST' })
   location.reload()
 })
@@ -111,7 +137,7 @@ async function loadModels() {
   $('status-model').textContent = online ? `${online} 个模型可用` : '未配置模型'
 }
 
-$('model-select').addEventListener('change', (e) => {
+on('model-select', 'change', (e) => {
   state.currentModel = e.target.value
 })
 
@@ -151,7 +177,7 @@ function renderConversations() {
   }
 }
 
-$('new-chat-btn').addEventListener('click', () => newChat())
+on('new-chat-btn', 'click', () => newChat())
 function newChat() {
   if (state.streaming) { toast('请先等待当前回复完成'); return }
   state.currentId = ''
@@ -213,18 +239,18 @@ function scrollBottom() {
 
 /* ---------- 发送 ---------- */
 const composer = $('composer')
-composer.addEventListener('input', () => {
+on(composer, 'input', () => {
   composer.style.height = 'auto'
   composer.style.height = Math.min(composer.scrollHeight, 160) + 'px'
 })
-composer.addEventListener('keydown', (e) => {
+on(composer, 'keydown', (e) => {
   if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
     e.preventDefault()
     send()
   }
 })
-$('send-btn').addEventListener('click', send)
-$('stop-btn').addEventListener('click', () => {
+on('send-btn', 'click', send)
+on('stop-btn', 'click', () => {
   if (state.abort) state.abort.abort()
 })
 
@@ -361,18 +387,18 @@ async function send() {
 /* ---------- 侧栏（手机） ---------- */
 function openSidebar() { $('sidebar').classList.add('open'); $('sidebar-overlay').classList.add('show') }
 function closeSidebar() { $('sidebar').classList.remove('open'); $('sidebar-overlay').classList.remove('show') }
-$('menu-btn').addEventListener('click', openSidebar)
-$('sidebar-overlay').addEventListener('click', closeSidebar)
+on('menu-btn', 'click', openSidebar)
+on('sidebar-overlay', 'click', closeSidebar)
 
 /* ---------- 设置 ---------- */
-$('settings-btn').addEventListener('click', () => {
+on('settings-btn', 'click', () => {
   $('app').querySelector('.chat-main').classList.add('hidden')
   $('settings-view').classList.remove('hidden')
   closeSidebar()
   renderModelCards()
   $('system-prompt').value = localStorage.getItem('dd_system') || ''
 })
-$('settings-back').addEventListener('click', () => {
+on('settings-back', 'click', () => {
   $('settings-view').classList.add('hidden')
   $('app').querySelector('.chat-main').classList.remove('hidden')
   loadModels()
@@ -418,16 +444,15 @@ function renderModelCards() {
   }
 }
 
-$('save-system-btn').addEventListener('click', () => {
+on('save-system-btn', 'click', () => {
   localStorage.setItem('dd_system', $('system-prompt').value.trim())
   toast('系统提示词已保存到本机')
 })
 
 /* ---------- 模型弹窗 ---------- */
-let editingId = null
-$('add-model-btn').addEventListener('click', () => openModal(null))
-$('modal-close').addEventListener('click', closeModal)
-$('model-modal').addEventListener('click', (e) => { if (e.target === $('model-modal')) closeModal() })
+on('add-model-btn', 'click', () => openModal(null))
+on('modal-close', 'click', closeModal)
+on('model-modal', 'click', (e) => { if (e.target === $('model-modal')) closeModal() })
 
 function openModal(model) {
   editingId = model ? model.id : null
@@ -456,9 +481,9 @@ function openModal(model) {
 }
 
 function closeModal() { $('model-modal').classList.add('hidden') }
-$('f-temp').addEventListener('input', (e) => { $('f-temp-val').textContent = e.target.value })
+on('f-temp', 'input', (e) => { $('f-temp-val').textContent = e.target.value })
 
-document.querySelector('[data-preset="gemini"]').addEventListener('click', () => {
+on(document.querySelector('[data-preset="gemini"]'), 'click', () => {
   $('f-protocol').value = 'openai'
   $('f-base').value = 'https://generativelanguage.googleapis.com/v1beta/openai/'
   $('f-modelid').value = 'gemini-2.5-flash'
@@ -466,10 +491,12 @@ document.querySelector('[data-preset="gemini"]').addEventListener('click', () =>
   $('modal-msg').className = 'modal-msg ok'
 })
 
-// 拉取上游模型列表
-$('fetch-models-btn').addEventListener('click', async () => {
+// 拉取上游模型列表（由页面顶部的事件委托调用）
+async function handleFetchModelsClick() {
   const btn = $('fetch-models-btn')
   const hint = $('fetch-hint')
+  if (!btn || !hint) return
+  if (btn.disabled) return // 正在拉取，防重复点击
   const base = $('f-base').value.trim()
   const key = $('f-key').value.trim()
   if (!base) {
@@ -484,11 +511,20 @@ $('fetch-models-btn').addEventListener('click', async () => {
   }
   btn.disabled = true
   btn.textContent = '拉取中…'
-  hint.textContent = '正在连接上游…'
-  hint.className = 'fetch-hint'
+  const started = Date.now()
+  const renderWaiting = () => {
+    const sec = Math.round((Date.now() - started) / 1000)
+    hint.textContent = `正在连接上游并拉取模型列表… 已等待 ${sec} 秒`
+    hint.className = 'fetch-hint'
+  }
+  renderWaiting()
+  const ticker = setInterval(renderWaiting, 500)
+  const controller = new AbortController()
+  const timeout = setTimeout(() => controller.abort(), 60_000)
   try {
     const res = await api('/api/models/fetch-list', {
       method: 'POST',
+      signal: controller.signal,
       body: JSON.stringify({
         base_url: base,
         protocol: $('f-protocol').value,
@@ -498,7 +534,7 @@ $('fetch-models-btn').addEventListener('click', async () => {
       }),
     })
     if (!res.ok || !res.data.ok) {
-      hint.textContent = '拉取失败：' + (res.data.message || res.data.error || '未知错误')
+      hint.textContent = '拉取失败：' + (res.data.message || res.data.error || `HTTP ${res.status}`)
       hint.className = 'fetch-hint err'
       return
     }
@@ -532,13 +568,18 @@ $('fetch-models-btn').addEventListener('click', async () => {
     hint.textContent = `✓ ${res.data.message}，可勾选多个一次性添加`
     hint.className = 'fetch-hint ok'
   } catch (e) {
-    hint.textContent = '拉取失败：' + e.message
+    const aborted = e && e.name === 'AbortError'
+    hint.textContent = aborted
+      ? '拉取失败：请求超时（60 秒），请检查网络或接口地址后重试'
+      : '拉取失败：' + ((e && e.message) || String(e))
     hint.className = 'fetch-hint err'
   } finally {
+    clearInterval(ticker)
+    clearTimeout(timeout)
     btn.disabled = false
     btn.textContent = '获取模型列表'
   }
-})
+}
 
 // 模型列表：勾选计数 + 全选/清空
 function selectedModelIds() {
@@ -549,7 +590,7 @@ function updateModelListCount() {
   $('modellist-count').textContent = n ? `已选 ${n} 个` : '已选 0 个'
   $('modellist-count').className = 'modellist-count' + (n ? ' active' : '')
 }
-$('modellist-all').addEventListener('click', () => {
+on('modellist-all', 'click', () => {
   const boxes = $('f-modellist').querySelectorAll('input[type=checkbox]')
   // 编辑模式只允许一个：全选退化为只选第一个
   if (editingId && boxes.length) {
@@ -559,7 +600,7 @@ $('modellist-all').addEventListener('click', () => {
   }
   updateModelListCount()
 })
-$('modellist-none').addEventListener('click', () => {
+on('modellist-none', 'click', () => {
   $('f-modellist').querySelectorAll('input[type=checkbox]').forEach((b) => { b.checked = false })
   updateModelListCount()
 })
@@ -579,7 +620,7 @@ function collectForm() {
   }
 }
 
-$('modal-save').addEventListener('click', async () => {
+on('modal-save', 'click', async () => {
   const data = collectForm()
   const checked = selectedModelIds()
 
@@ -645,7 +686,7 @@ $('modal-save').addEventListener('click', async () => {
   }
 })
 
-$('modal-test').addEventListener('click', async () => {
+on('modal-test', 'click', async () => {
   const msg = $('modal-msg')
   const data = collectForm()
   if (!data.base_url || !data.model_id) {

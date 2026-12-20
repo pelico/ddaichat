@@ -6,7 +6,8 @@ const FIRST_TOKEN_TIMEOUT_MS = 60_000 // 发起请求到收到首段响应数据
 const STREAM_IDLE_TIMEOUT_MS = 30_000 // 流式相邻数据块之间的最大间隔
 const NON_STREAM_TIMEOUT_MS = 180_000 // 非流式模式等待完整响应
 const TEST_TIMEOUT_MS = 45_000 // 设置页「测试连接」
-const LIST_TIMEOUT_MS = 20_000 // 拉取模型列表（单次尝试）
+const LIST_TIMEOUT_MS = 15_000 // 拉取模型列表（单次尝试）
+const LIST_TOTAL_BUDGET_MS = 40_000 // 拉取模型列表总时限，避免多候选长时间等待
 
 const BACKOFF_BASE_MS = 10_000
 const BACKOFF_CAP_MS = 10 * 60_000
@@ -474,9 +475,9 @@ interface ListTryResult {
   error: string
 }
 
-async function tryFetchModelList(candidate: ModelListCandidate): Promise<ListTryResult> {
+async function tryFetchModelList(candidate: ModelListCandidate, timeoutMs = LIST_TIMEOUT_MS): Promise<ListTryResult> {
   const controller = new AbortController()
-  const timer = setTimeout(() => controller.abort(), LIST_TIMEOUT_MS)
+  const timer = setTimeout(() => controller.abort(), timeoutMs)
   try {
     // 注意：GET 请求不要带 Content-Type: application/json，部分网关会因此报 Internal server error
     const resp = await fetch(candidate.url, {
@@ -526,8 +527,12 @@ export async function fetchModelList(
     return { ok: false, models: [], message: plan.hintOnly || '无法生成模型列表请求地址' }
   }
   const failures: { url: string; error: string }[] = []
+  let timedOut = false
+  const deadline = Date.now() + LIST_TOTAL_BUDGET_MS
   for (const candidate of plan.candidates) {
-    const r = await tryFetchModelList(candidate)
+    const remaining = deadline - Date.now()
+    if (remaining < 1000) { timedOut = true; break }
+    const r = await tryFetchModelList(candidate, Math.min(LIST_TIMEOUT_MS, remaining))
     if (r.ok) {
       const models = Array.from(new Set(r.models)).sort()
       const src = candidate.source ? `（来自 ${candidate.source}）` : ''
@@ -541,10 +546,11 @@ export async function fetchModelList(
   const authHint = failures.some((f) => /HTTP (401|403)/.test(f.error))
     ? '；若网关开启了认证（Authenticated Gateway）或启用了 BYOK，请确认当前 Key 与网关配置匹配'
     : ''
+  const timeoutHint = timedOut ? `；总耗时超过 ${LIST_TOTAL_BUDGET_MS / 1000} 秒，剩余地址未尝试` : ''
   return {
     ok: false,
     models: [],
-    message: `接口返回异常：${detail}${authHint}`.slice(0, 600),
+    message: `接口返回异常：${detail}${authHint}${timeoutHint}`.slice(0, 600),
   }
 }
 
