@@ -140,6 +140,7 @@ a { color: var(--accent-2); }
 .msg-content a { color: var(--accent-2); }
 .cursor-blink::after { content: ''; display: inline-block; width: 7px; height: 15px; background: var(--accent-2); vertical-align: text-bottom; margin-left: 2px; animation: blink 1s steps(2) infinite; }
 .msg-error { color: var(--danger); margin-top: 8px; font-size: 13px; }
+.msg-stopped { color: var(--text-dim); margin-top: 8px; font-size: 12px; }
 @keyframes blink { 50% { opacity: 0; } }
 
 /* ---------- 输入 ---------- */
@@ -161,6 +162,8 @@ a { color: var(--accent-2); }
 }
 .send-btn:hover { background: var(--accent-2); }
 .send-btn:disabled { opacity: .4; cursor: not-allowed; }
+.stop-btn { background: var(--danger); }
+.stop-btn:hover { background: #ff8a8a; }
 .composer-note { max-width: 820px; margin: 8px auto 0; text-align: center; color: var(--text-dim); font-size: 11px; }
 
 /* ---------- 设置 ---------- */

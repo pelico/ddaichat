@@ -50,15 +50,14 @@ export const onRequestPost: PagesFunction<Env> = async ({ request, env }) => {
     'INSERT INTO messages (id, conversation_id, role, content, model_name, created_at) VALUES (?, ?, ?, ?, ?, ?)'
   ).bind(newId(), conversationId, 'user', content, '', now).run()
 
-  // 组装上下文：取该会话最近 max_context 条，按时间正序（当前 max_context 取全局最大或按选中模型）
-  const maxContext = requestedModel === 'auto'
-    ? Math.max(...candidates.map((m) => m.max_context), 10)
-    : candidates[0].max_context
+  // 组装上下文：先按候选模型中最大的 max_context 取最近消息，
+  // 真正发给上游前再由 streamChat 按每个模型自己的 max_context 裁剪
+  const maxContext = Math.max(...candidates.map((m) => Math.max(1, Math.floor(Number(m.max_context) || 0))))
 
   const { results } = await env.DB.prepare(
     `SELECT role, content FROM messages WHERE conversation_id = ?
      ORDER BY created_at DESC, rowid DESC LIMIT ?`
-  ).bind(conversationId, Math.max(1, maxContext)).all()
+  ).bind(conversationId, maxContext).all()
   const history = ((results || []) as { role: string; content: string }[]).reverse()
 
   const messages: ChatMessage[] = []

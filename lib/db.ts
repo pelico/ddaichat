@@ -21,6 +21,9 @@ export async function ensureSchema(env: Env): Promise<void> {
       FOREIGN KEY (conversation_id) REFERENCES conversations(id) ON DELETE CASCADE)`,
     `CREATE INDEX IF NOT EXISTS idx_messages_conv ON messages(conversation_id, created_at)`,
     `CREATE TABLE IF NOT EXISTS app_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)`,
+    `CREATE TABLE IF NOT EXISTS login_attempts (
+      key TEXT PRIMARY KEY, count INTEGER NOT NULL DEFAULT 0,
+      first_at INTEGER NOT NULL, blocked_until INTEGER NOT NULL DEFAULT 0)`,
   ]
   for (const sql of stmts) {
     await env.DB.prepare(sql).run()

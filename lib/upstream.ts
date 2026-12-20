@@ -1,7 +1,13 @@
 // 上游模型调用：OpenAI 兼容 / Gemini 原生双协议 + SSE 流式 + 故障退避切换
 import type { Env, ChatMessage, PublicModel } from './types'
 
-const REQUEST_TIMEOUT_MS = 90_000
+// 超时策略：没有整条流的总时长上限（长回答/推理模型可一直流式输出）
+const FIRST_TOKEN_TIMEOUT_MS = 60_000 // 发起请求到收到首段响应数据
+const STREAM_IDLE_TIMEOUT_MS = 30_000 // 流式相邻数据块之间的最大间隔
+const NON_STREAM_TIMEOUT_MS = 180_000 // 非流式模式等待完整响应
+const TEST_TIMEOUT_MS = 45_000 // 设置页「测试连接」
+const LIST_TIMEOUT_MS = 20_000 // 拉取模型列表（单次尝试）
+
 const BACKOFF_BASE_MS = 10_000
 const BACKOFF_CAP_MS = 10 * 60_000
 
@@ -54,7 +60,7 @@ function buildRequest(model: PublicModel, messages: ChatMessage[], stream: boole
     }
   }
 
-  // OpenAI 兼容（含 Google AI Studio /v1beta/openai/）
+  // OpenAI 兼容（含 Google AI Studio /v1beta/openai/ 与 AI Gateway /compat）
   let base = normalizeBase(model.base_url)
   if (!/\/chat\/completions$/.test(base)) base = `${base}/chat/completions`
   return {
@@ -120,7 +126,18 @@ async function attempt(
   const useStream = !!model.supports_stream
   const prepared = buildRequest(model, messages, useStream)
   const controller = new AbortController()
-  const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS)
+  // 分阶段超时：先等首段响应，收到数据后切换为流式空闲超时，每个数据块都会重置
+  let timer: ReturnType<typeof setTimeout> | null = null
+  let timeoutKind: '' | 'first' | 'idle' | 'total' = ''
+  const arm = (ms: number, kind: 'first' | 'idle' | 'total') => {
+    if (timer) clearTimeout(timer)
+    timer = setTimeout(() => {
+      timeoutKind = kind
+      controller.abort()
+    }, ms)
+  }
+  arm(useStream ? FIRST_TOKEN_TIMEOUT_MS : NON_STREAM_TIMEOUT_MS, useStream ? 'first' : 'total')
+
   let text = ''
   let emitted = false
 
@@ -152,6 +169,8 @@ async function attempt(
     while (true) {
       const { done, value } = await reader.read()
       if (done) break
+      // 收到任意数据即说明上游仍在输出：重置为空闲超时
+      arm(STREAM_IDLE_TIMEOUT_MS, 'idle')
       buffer += decoder.decode(value, { stream: true })
       let idx: number
       while ((idx = buffer.indexOf('\n')) >= 0) {
@@ -173,10 +192,14 @@ async function attempt(
     if (!text) return { ok: false, text, partial: false, reason: '空响应' }
     return { ok: true, text, partial: false, reason: '' }
   } catch (e) {
-    const reason = e instanceof Error ? e.message : String(e)
+    let reason: string
+    if (timeoutKind === 'first') reason = `首段响应超时（${FIRST_TOKEN_TIMEOUT_MS / 1000} 秒内未收到内容）`
+    else if (timeoutKind === 'idle') reason = `流式输出超时（${STREAM_IDLE_TIMEOUT_MS / 1000} 秒无新数据）`
+    else if (timeoutKind === 'total') reason = `响应超时（${NON_STREAM_TIMEOUT_MS / 1000} 秒）`
+    else reason = e instanceof Error ? e.message : String(e)
     return { ok: false, text, partial: emitted, reason }
   } finally {
-    clearTimeout(timer)
+    if (timer) clearTimeout(timer)
   }
 }
 
@@ -194,6 +217,14 @@ async function markSuccess(env: Env, model: PublicModel): Promise<void> {
   await env.DB.prepare(
     "UPDATE models SET fail_count = 0, cooldown_until = 0, last_error = '', updated_at = ? WHERE id = ?"
   ).bind(Date.now(), model.id).run()
+}
+
+// 按单个模型的上下文条数裁剪：系统提示始终保留，只取最近 N 条对话消息
+export function trimMessages(messages: ChatMessage[], maxContext: number): ChatMessage[] {
+  const limit = Math.max(1, Math.floor(Number(maxContext) || 0))
+  const systems = messages.filter((m) => m.role === 'system')
+  const rest = messages.filter((m) => m.role !== 'system')
+  return [...systems, ...rest.slice(-limit)]
 }
 
 export interface StreamHooks {
@@ -224,7 +255,9 @@ export function streamChat(
       let metaSent = false
       for (const model of candidates) {
         if (hooks.onAttempt) await hooks.onAttempt(model.name)
-        const result = await attempt(env, model, messages, ctrl, () => {
+        // 每个模型按自己的 max_context 裁剪上下文
+        const modelMessages = trimMessages(messages, model.max_context)
+        const result = await attempt(env, model, modelMessages, ctrl, () => {
           if (!metaSent) {
             metaSent = true
             const conversationId = hooks.onMeta ? hooks.onMeta() : ''
@@ -262,64 +295,251 @@ export function streamChat(
   })
 }
 
+/* ---------- 拉取上游模型列表（支持直连与 Cloudflare AI Gateway） ---------- */
+
+const GOOGLE_LIST_URL = 'https://generativelanguage.googleapis.com/v1beta/models?pageSize=1000'
+
+interface ModelListCandidate {
+  url: string
+  headers: Record<string, string>
+  source: string // 成功时提示来源（为空表示上游本身）
+}
+
+interface CandidatePlan {
+  candidates: ModelListCandidate[]
+  hintOnly?: string
+}
+
+// 根据 base_url / 协议 / Key 生成候选的列表请求地址（按顺序尝试）
+function buildListCandidates(
+  baseUrl: string,
+  protocol: PublicModel['protocol'],
+  apiKey: string,
+  modelHint: string
+): CandidatePlan {
+  const base = normalizeBase(baseUrl)
+  const key = apiKey.trim()
+  const candidates: ModelListCandidate[] = []
+  const isGoogleKey = /^AIza[0-9A-Za-z_-]{10,}/.test(key)
+
+  // Cloudflare AI Gateway 中转
+  const aig = base.match(/^(https?:\/\/gateway\.ai\.cloudflare\.com\/v1\/[^/]+\/[^/]+)\/(.+)$/i)
+  if (aig) {
+    const gwRoot = aig[1]
+    const rest = aig[2].replace(/^\/+|\/+$/g, '')
+    const provider = (rest.split('/')[0] || '').toLowerCase()
+
+    // 统一接口 /compat：没有 /models，按模型前缀或 Google Key 回退到 Google 官方列表
+    if (provider === 'compat') {
+      const hintProvider = modelHint.includes('/') ? modelHint.split('/')[0].toLowerCase() : ''
+      if (hintProvider === 'google-ai-studio' || isGoogleKey || protocol === 'gemini') {
+        if (isGoogleKey) {
+          candidates.push({
+            url: GOOGLE_LIST_URL,
+            headers: { 'x-goog-api-key': key },
+            source: 'Google 官方接口（compat 网关不支持列模型）',
+          })
+        }
+        return {
+          candidates,
+          hintOnly: candidates.length
+            ? undefined
+            : 'Cloudflare AI Gateway 的 /compat 统一接口不提供模型列表，且当前 Key 不是 AIza 开头的 Google Key，无法回退官方列表；请手动填写模型 ID（格式：google-ai-studio/gemini-2.5-flash）',
+        }
+      }
+      return {
+        candidates: [],
+        hintOnly: 'Cloudflare AI Gateway 的 /compat 统一接口不提供模型列表，请手动填写模型 ID（格式：{provider}/{model}，如 google-ai-studio/gemini-2.5-flash）',
+      }
+    }
+
+    // Google AI Studio 网关：依次试 v1beta 原生、v1 原生、OpenAI 兼容列表；不行再用 Google Key 回退官方列表
+    if (provider === 'google-ai-studio') {
+      const gwBase = `${gwRoot}/google-ai-studio`
+      candidates.push(
+        { url: `${gwBase}/v1beta/models?pageSize=1000`, headers: { 'x-goog-api-key': key }, source: '' },
+        { url: `${gwBase}/v1/models?pageSize=1000`, headers: { 'x-goog-api-key': key }, source: '' },
+        { url: `${gwBase}/v1beta/openai/models`, headers: { Authorization: `Bearer ${key}` }, source: '' }
+      )
+      if (isGoogleKey) {
+        candidates.push({
+          url: GOOGLE_LIST_URL,
+          headers: { 'x-goog-api-key': key },
+          source: 'Google 官方接口（网关列模型不可用）',
+        })
+      }
+      return { candidates }
+    }
+
+    // 其他 AI Gateway 提供商：尝试通用的 OpenAI 风格模型列表
+    const gwBase = `${gwRoot}/${rest.split('/')[0]}`
+    candidates.push(
+      { url: `${gwBase}/v1/models`, headers: { Authorization: `Bearer ${key}` }, source: '' },
+      { url: `${gwBase}/models`, headers: { Authorization: `Bearer ${key}` }, source: '' }
+    )
+    return { candidates }
+  }
+
+  // 直连 Gemini 原生
+  if (protocol === 'gemini') {
+    let b = base
+    if (/\/openai$/i.test(b)) {
+      candidates.push({ url: `${b}/models`, headers: { Authorization: `Bearer ${key}` }, source: '' })
+      b = b.replace(/\/openai$/i, '')
+    }
+    const rootNoVer = b.replace(/\/(v1beta|v1)$/i, '')
+    candidates.push(
+      { url: `${rootNoVer}/v1beta/models?pageSize=1000`, headers: { 'x-goog-api-key': key }, source: '' },
+      { url: `${rootNoVer}/v1/models?pageSize=1000`, headers: { 'x-goog-api-key': key }, source: '' }
+    )
+    return { candidates }
+  }
+
+  // 直连 OpenAI 兼容
+  let b = base.replace(/\/chat\/completions$/, '')
+  candidates.push({ url: `${b}/models`, headers: { Authorization: `Bearer ${key}` }, source: '' })
+  // Google AI Studio 的 OpenAI 兼容端点若未实现 /models，回退到原生列表接口
+  if (/generativelanguage\.googleapis\.com\/v1beta\/openai/i.test(b)) {
+    candidates.push({ url: GOOGLE_LIST_URL, headers: { 'x-goog-api-key': key }, source: 'Google 原生列表接口' })
+  } else if (/\/v1beta\/openai$/i.test(b)) {
+    candidates.push({
+      url: `${b.replace(/\/openai$/i, '')}/models?pageSize=1000`,
+      headers: { 'x-goog-api-key': key },
+      source: '',
+    })
+  }
+  return { candidates }
+}
+
+// 兼容 OpenAI（data[].id）、Gemini 原生（models[].name）及网关包装（result[]）等返回结构
+function extractModelNames(json: unknown): string[] {
+  const out = new Set<string>()
+  const push = (v: unknown) => {
+    if (typeof v === 'string') {
+      const id = v.trim().replace(/^models\//, '')
+      if (id) out.add(id)
+    } else if (v && typeof v === 'object') {
+      const o = v as Record<string, unknown>
+      push(o.id ?? o.name ?? o.model ?? '')
+    }
+  }
+  if (Array.isArray(json)) {
+    for (const item of json) push(item)
+  } else if (json && typeof json === 'object') {
+    const obj = json as Record<string, unknown>
+    for (const field of ['models', 'data', 'result', 'list']) {
+      const arr = obj[field]
+      if (Array.isArray(arr)) for (const item of arr) push(item)
+    }
+  }
+  return Array.from(out)
+}
+
+function extractErrorText(json: unknown): string {
+  if (!json || typeof json !== 'object') return ''
+  const obj = json as Record<string, unknown>
+  const err = obj.error
+  if (typeof err === 'string') return err
+  if (Array.isArray(err)) {
+    return err
+      .map((e) => {
+        if (typeof e === 'string') return e
+        if (e && typeof e === 'object') {
+          const o = e as Record<string, unknown>
+          return [o.message, o.code].filter(Boolean).join(' ')
+        }
+        return ''
+      })
+      .filter(Boolean)
+      .join('; ')
+  }
+  if (err && typeof err === 'object') {
+    const o = err as Record<string, unknown>
+    return String(o.message || o.type || o.code || '')
+  }
+  if (obj.success === false) {
+    return typeof obj.message === 'string' ? obj.message : '网关返回失败'
+  }
+  return ''
+}
+
+interface ListTryResult {
+  ok: boolean
+  models: string[]
+  error: string
+}
+
+async function tryFetchModelList(candidate: ModelListCandidate): Promise<ListTryResult> {
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), LIST_TIMEOUT_MS)
+  try {
+    // 注意：GET 请求不要带 Content-Type: application/json，部分网关会因此报 Internal server error
+    const resp = await fetch(candidate.url, {
+      method: 'GET',
+      headers: candidate.headers,
+      signal: controller.signal,
+    })
+    const text = await resp.text().catch(() => '')
+    if (!resp.ok) {
+      let detail = ''
+      try {
+        detail = extractErrorText(JSON.parse(text))
+      } catch {
+        detail = text.slice(0, 120)
+      }
+      return { ok: false, models: [], error: `HTTP ${resp.status}${detail ? ' ' + detail : ''}` }
+    }
+    let json: unknown
+    try {
+      json = JSON.parse(text)
+    } catch {
+      return { ok: false, models: [], error: `返回非 JSON：${text.slice(0, 100)}` }
+    }
+    const models = extractModelNames(json)
+    if (models.length) return { ok: true, models, error: '' }
+    const errText = extractErrorText(json)
+    return { ok: false, models: [], error: errText || `未解析到模型（${text.slice(0, 100)}）` }
+  } catch (e) {
+    const msg = e instanceof Error
+      ? (e.name === 'AbortError' ? '请求超时' : e.message)
+      : String(e)
+    return { ok: false, models: [], error: msg }
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
 // 拉取上游可用模型列表（供设置页选择）
 export async function fetchModelList(
   baseUrl: string,
   protocol: PublicModel['protocol'],
-  apiKey: string
+  apiKey: string,
+  modelHint = ''
 ): Promise<{ ok: boolean; models: string[]; message: string }> {
-  const controller = new AbortController()
-  const timer = setTimeout(() => controller.abort(), 20_000)
-  try {
-    if (protocol === 'gemini') {
-      let base = normalizeBase(baseUrl)
-      if (!/\/v1beta$/.test(base) && !/v1beta\//.test(base)) base = `${base}/v1beta`
-      const url = `${base}/models`
-      const resp = await fetch(url, {
-        method: 'GET',
-        headers: { 'x-goog-api-key': apiKey },
-        signal: controller.signal,
-      })
-      if (!resp.ok) {
-        const body = await resp.text().catch(() => '')
-        return { ok: false, models: [], message: `HTTP ${resp.status} ${body.slice(0, 200)}` }
-      }
-      const json = await resp.json()
-      const models = (json?.models || [])
-        .map((m: { name?: string }) => (m.name || '').replace(/^models\//, ''))
-        .filter(Boolean)
-        .sort()
-      return models.length
-        ? { ok: true, models, message: `找到 ${models.length} 个模型` }
-        : { ok: false, models: [], message: '接口返回为空，请检查 Key 与接口地址' }
+  const plan = buildListCandidates(baseUrl, protocol, apiKey, modelHint)
+  if (!plan.candidates.length) {
+    return { ok: false, models: [], message: plan.hintOnly || '无法生成模型列表请求地址' }
+  }
+  const failures: { url: string; error: string }[] = []
+  for (const candidate of plan.candidates) {
+    const r = await tryFetchModelList(candidate)
+    if (r.ok) {
+      const models = Array.from(new Set(r.models)).sort()
+      const src = candidate.source ? `（来自 ${candidate.source}）` : ''
+      return { ok: true, models, message: `找到 ${models.length} 个模型${src}` }
     }
-
-    // OpenAI 兼容（含 Google AI Studio /v1beta/openai/）
-    let base = normalizeBase(baseUrl)
-    // 去掉可能已拼上的 /chat/completions
-    base = base.replace(/\/chat\/completions$/, '')
-    const url = `${base}/models`
-    const resp = await fetch(url, {
-      method: 'GET',
-      headers: { Authorization: `Bearer ${apiKey}` },
-      signal: controller.signal,
-    })
-    if (!resp.ok) {
-      const body = await resp.text().catch(() => '')
-      return { ok: false, models: [], message: `HTTP ${resp.status} ${body.slice(0, 200)}` }
-    }
-    const json = await resp.json()
-    const models = (json?.data || [])
-      .map((m: { id?: string }) => (m.id || '').trim())
-      .filter(Boolean)
-      .sort()
-    return models.length
-      ? { ok: true, models, message: `找到 ${models.length} 个模型` }
-      : { ok: false, models: [], message: '接口返回为空，请检查 Key 与接口地址' }
-  } catch (e) {
-    return { ok: false, models: [], message: e instanceof Error ? e.message : String(e) }
-  } finally {
-    clearTimeout(timer)
+    failures.push({ url: candidate.url, error: r.error })
+  }
+  const detail = failures
+    .map((f) => `${f.url.replace(/^https?:\/\//, '').slice(0, 95)} → ${f.error.slice(0, 110)}`)
+    .join('；')
+  const authHint = failures.some((f) => /HTTP (401|403)/.test(f.error))
+    ? '；若网关开启了认证（Authenticated Gateway）或启用了 BYOK，请确认当前 Key 与网关配置匹配'
+    : ''
+  return {
+    ok: false,
+    models: [],
+    message: `接口返回异常：${detail}${authHint}`.slice(0, 600),
   }
 }
 
@@ -329,7 +549,7 @@ export async function testModel(env: Env, model: PublicModel): Promise<{ ok: boo
     { role: 'user', content: '只回复两个字：正常' },
   ], false)
   const controller = new AbortController()
-  const timer = setTimeout(() => controller.abort(), 20_000)
+  const timer = setTimeout(() => controller.abort(), TEST_TIMEOUT_MS)
   try {
     const resp = await fetch(prepared.url, {
       method: 'POST',

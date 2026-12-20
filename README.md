@@ -4,12 +4,13 @@
 
 ## 功能
 
-- **密码保护**：单密码登录，会话用 HMAC 签名 Cookie，30 天有效
+- **密码保护**：单密码登录，会话用 HMAC 签名 Cookie，30 天有效；同一 IP 15 分钟内失败 10 次后临时限制登录 15 分钟（D1 计数）
 - **历史记录**：会话列表 + 消息持久化到 D1，发送时自动携带最近 N 条上下文
-- **Auto 自动退避**：按优先级依次尝试模型，遇到 429 / 限流 / 故障自动切换下一个；失败模型进入指数退避冷却（10s → 20s → 40s … 上限 10 分钟 + 随机抖动），冷却结束后自动恢复
-- **双协议**：OpenAI 兼容（含 Google AI Studio 的 `/v1beta/openai/`）与 Gemini 原生 `streamGenerateContent`
-- **自动获取模型**：填好接口地址和 Key，点一下即可拉取上游可用模型列表并直接选择，无需手填模型 ID
-- **流式打字**：SSE 流式输出，首个 token 前失败可无缝切换模型
+- **Auto 自动退避**：按优先级依次尝试模型，遇到 429 / 限流 / 故障自动切换下一个；每个模型按自己的 `max_context` 裁剪上下文后再发送；失败模型进入指数退避冷却（10s → 20s → 40s … 上限 10 分钟 + 随机抖动），冷却结束后自动恢复
+- **双协议**：OpenAI 兼容（含 Google AI Studio 的 `.../v1beta/openai/`、Cloudflare AI Gateway 的 `/compat`）与 Gemini 原生 `streamGenerateContent`（含 AI Gateway 的 `.../google-ai-studio`）
+- **自动获取模型**：填好接口地址和 Key，点一下即可拉取上游可用模型列表并直接选择，无需手填模型 ID；兼容 AI Gateway，必要时自动回退到 Google 官方列表
+- **流式打字**：SSE 流式输出，首个 token 前失败可无缝切换模型；可随时点「停止生成」保留已输出内容；Markdown 节流渲染避免长回复卡顿
+- **超时策略**：首段响应 60 秒超时、流式相邻数据块 30 秒空闲超时（每收到数据即重置）、非流式 180 秒；不限制整条回复的总时长
 - **密钥安全**：模型 API Key 用 AES-GCM 加密后存入 D1，不落明文
 - **手机适配**：响应式布局，侧栏抽屉，触摸友好
 
@@ -79,8 +80,9 @@ Pages 项目 → **Settings → Custom domains** → 添加你已经拥有的域
 - **编辑模型**：列表为单选，勾选后自动填入模型 ID，保存仍只更新当前模型。
 - OpenAI 兼容接口：调用 `GET {base_url}/models`
 - Gemini 原生：调用 `GET {base_url}/v1beta/models`
+- Cloudflare AI Gateway：自动识别 `gateway.ai.cloudflare.com` 地址，依次尝试对应网关和厂商的列表接口；若网关不支持列模型且 Key 是 `AIza` 开头的 Google Key，会自动回退到 Google 官方列表（只取模型名录，对话仍走你的网关）
 
-如果拉取失败（接口不支持列表、Key 无权限等），仍可手动填写模型 ID 走单条添加。
+如果拉取失败，提示会带上尝试过的地址与上游返回的错误；仍可手动填写模型 ID 走单条添加。
 
 ### Google Gemini（AI Studio，推荐）
 
@@ -90,6 +92,30 @@ Pages 项目 → **Settings → Custom domains** → 添加你已经拥有的域
 - **接口地址**：`https://generativelanguage.googleapis.com/v1beta/openai/`
 - **模型 ID**：`gemini-2.5-flash`（或 `gemini-2.5-pro` 等）
 - **API Key**：`AIza...`
+
+### 通过 Cloudflare AI Gateway 中转（Google AI Studio）
+
+两种接法都支持：
+
+**方式 A：网关透传 Gemini 原生协议（推荐）**
+
+- **协议**：Google Gemini 原生
+- **接口地址**：`https://gateway.ai.cloudflare.com/v1/<账号ID>/<网关名>/google-ai-studio`（不用带 `/v1beta`，代码会自动补）
+- **模型 ID**：`gemini-2.5-flash`
+- **API Key**：Google AI Studio 的 `AIza...`
+
+**方式 B：网关统一接口（OpenAI 兼容）**
+
+- **协议**：OpenAI 兼容
+- **接口地址**：`https://gateway.ai.cloudflare.com/v1/<账号ID>/<网关名>/compat`
+- **模型 ID**：`google-ai-studio/gemini-2.5-flash`（要带 `提供商/` 前缀）
+- **API Key**：对应厂商 Key（Google 即 `AIza...`）
+
+说明：
+
+- `/compat` 统一接口本身不提供模型列表，点「获取模型列表」时若 Key 为 `AIza...` 会自动改为从 Google 官方拉取模型名录，否则提示手动填写模型 ID；这不影响对话走网关
+- 网关若开启了 **Authenticated Gateway** 或 **BYOK / Unified Billing**（需要 `cf-aig-authorization` 或把 Cloudflare Token 当 Key），当前版本只支持单个 Key 字段，暂不直接支持；请使用未认证网关 + 厂商 Key
+- 若列表拉取失败，错误提示会列出实际请求的地址和 HTTP 状态，方便排查
 
 ### DeepSeek
 
@@ -133,12 +159,14 @@ npm run dev      # http://localhost:8788
 - `models`：模型配置（含加密后的 key、优先级、冷却状态）
 - `conversations`：会话
 - `messages`：消息（含实际使用的模型名）
-- `app_meta`：初始化标记
+- `login_attempts`：登录失败计数与临时封禁（按 IP）
+- `app_meta`：初始化标记与结构版本
 
 ## 说明
 
 - 系统提示词保存在浏览器 localStorage，仅本机生效
-- API Key 在设置页可明文回显（需登录），用于编辑
+- API Key 用 AES-GCM 加密存入 D1，模型列表接口不返回明文；编辑时 Key 留空表示不修改
+- 登录防爆破基于 D1 按 IP 计数：15 分钟内失败 10 次后限制登录 15 分钟（第 10 次失败即返回 429）
 - 单密码模式适合个人/小圈子使用；如需多用户请自行扩展
 
 ## License

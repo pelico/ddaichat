@@ -224,6 +224,9 @@ composer.addEventListener('keydown', (e) => {
   }
 })
 $('send-btn').addEventListener('click', send)
+$('stop-btn').addEventListener('click', () => {
+  if (state.abort) state.abort.abort()
+})
 
 async function send() {
   if (state.streaming) return
@@ -235,6 +238,8 @@ async function send() {
   composer.style.height = 'auto'
   state.streaming = true
   $('send-btn').disabled = true
+  $('send-btn').classList.add('hidden')
+  $('stop-btn').classList.remove('hidden')
 
   appendMessage('user', content)
   const contentEl = appendMessage('assistant', '', '', true)
@@ -242,6 +247,20 @@ async function send() {
   let full = ''
   let gotMeta = false
   let gotError = false
+
+  // 流式输出节流：合并高频 delta，最多每 80ms 重渲染一次 Markdown
+  let renderTimer = null
+  let lastRender = 0
+  const RENDER_INTERVAL = 80
+  const scheduleRender = () => {
+    if (renderTimer) return
+    renderTimer = setTimeout(() => {
+      renderTimer = null
+      lastRender = Date.now()
+      contentEl.innerHTML = md(full)
+      scrollBottom()
+    }, Math.max(0, RENDER_INTERVAL - (Date.now() - lastRender)))
+  }
 
   const controller = new AbortController()
   state.abort = controller
@@ -288,13 +307,13 @@ async function send() {
           nameEl.innerHTML = `助手 <span class="msg-model">· ${escapeHtml(data.model)}</span>`
         } else if (event === 'delta') {
           full += data.text || ''
-          contentEl.innerHTML = md(full)
           contentEl.classList.add('cursor-blink')
-          scrollBottom()
+          scheduleRender()
         } else if (event === 'done') {
           if (!gotMeta) nameEl.innerHTML = `助手 <span class="msg-model">· ${escapeHtml(data.model)}</span>`
         } else if (event === 'error') {
           gotError = true
+          if (renderTimer) { clearTimeout(renderTimer); renderTimer = null }
           contentEl.classList.remove('cursor-blink')
           const errMsg = escapeHtml(data.message || '出错了')
           // 已输出部分内容时保留原文、错误追加在末尾；否则只显示错误原因
@@ -305,18 +324,34 @@ async function send() {
         }
       }
     }
+    // 收尾：补上尚未渲染的节流内容
+    if (renderTimer) { clearTimeout(renderTimer); renderTimer = null }
     contentEl.classList.remove('cursor-blink')
-    if (!full && !gotError) contentEl.innerHTML = '<span style="color:var(--text-dim)">（无回复内容）</span>'
+    if (!gotError) {
+      contentEl.innerHTML = full
+        ? md(full)
+        : '<span style="color:var(--text-dim)">（无回复内容）</span>'
+    }
   } catch (e) {
+    if (renderTimer) { clearTimeout(renderTimer); renderTimer = null }
     contentEl.classList.remove('cursor-blink')
-    if (e.name !== 'AbortError') {
+    if (e.name === 'AbortError') {
+      // 用户点击停止：保留已生成的部分内容
+      contentEl.innerHTML = full
+        ? md(full) + '<div class="msg-stopped">已停止生成</div>'
+        : '<span style="color:var(--text-dim)">（已停止生成）</span>'
+      toast('已停止生成')
+    } else {
       contentEl.innerHTML = `<span style="color:var(--danger)">${escapeHtml(e.message)}</span>`
       toast(e.message)
     }
   } finally {
+    if (renderTimer) { clearTimeout(renderTimer); renderTimer = null }
     state.streaming = false
     state.abort = null
     $('send-btn').disabled = false
+    $('send-btn').classList.remove('hidden')
+    $('stop-btn').classList.add('hidden')
     // conversation_id 已由 meta 事件回填，无需再猜测最新会话
     await loadConversations()
     renderConversations()
@@ -459,6 +494,7 @@ $('fetch-models-btn').addEventListener('click', async () => {
         protocol: $('f-protocol').value,
         api_key: key,
         model_id: editingId || '',
+        model_hint: $('f-modelid').value.trim(),
       }),
     })
     if (!res.ok || !res.data.ok) {
