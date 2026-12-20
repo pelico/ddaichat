@@ -245,16 +245,31 @@ export function streamChat(
   return new ReadableStream<Uint8Array>({
     async start(ctrl) {
       const now = Date.now()
+      const cooling = models.filter((m) => m.enabled && m.cooldown_until > now)
       const candidates = models.filter((m) => m.enabled && m.cooldown_until <= now)
 
       if (!candidates.length) {
-        ctrl.enqueue(encoder.encode(sseEvent('error', { message: '所有模型都在冷却期或已禁用，请稍后再试或检查模型配置' })))
+        let message = '所有模型都在冷却期或已禁用，请稍后再试或检查模型配置'
+        if (cooling.length) {
+          const soonest = cooling.reduce((a, b) => (a.cooldown_until < b.cooldown_until ? a : b))
+          const waitSec = Math.max(1, Math.ceil((soonest.cooldown_until - now) / 1000))
+          const who = cooling.length === 1
+            ? `模型「${soonest.name}」正在冷却，约 ${waitSec} 秒后自动恢复`
+            : `${cooling.length} 个模型正在冷却，最近约 ${waitSec} 秒后恢复（${soonest.name}）`
+          const disabledCount = models.length - cooling.length
+          message = `暂无可用模型：${who}${disabledCount > 0 ? `；另有 ${disabledCount} 个已禁用` : ''}`
+        } else if (models.length) {
+          message = '所有模型均已禁用，请到模型设置中启用'
+        }
+        ctrl.enqueue(encoder.encode(sseEvent('error', { message })))
         ctrl.close()
         return
       }
 
       let metaSent = false
-      for (const model of candidates) {
+      const failures: string[] = []
+      for (let i = 0; i < candidates.length; i++) {
+        const model = candidates[i]
         if (hooks.onAttempt) await hooks.onAttempt(model.name)
         // 每个模型按自己的 max_context 裁剪上下文
         const modelMessages = trimMessages(messages, model.max_context)
@@ -282,15 +297,24 @@ export function streamChat(
         }
 
         try { await markFailure(env, model, result.reason) } catch (e) { console.error('markFailure failed', e) }
+        failures.push(`${model.name}：${result.reason.slice(0, 120)}`)
         if (result.partial) {
           ctrl.enqueue(encoder.encode(sseEvent('error', { message: `模型「${model.name}」输出中断：${result.reason}` })))
           ctrl.close()
           return
         }
-        // 尚未输出任何内容，静默切换到下一个模型
+        // 尚未输出任何内容：把失败原因和切换目标发给前端，避免长时间无反馈
+        const next = candidates[i + 1]
+        ctrl.enqueue(encoder.encode(sseEvent('retry', {
+          failed: model.name,
+          reason: result.reason.slice(0, 160),
+          next: next ? next.name : '',
+          remaining: candidates.length - i - 1,
+        })))
+        // 然后切换到下一个模型
       }
 
-      ctrl.enqueue(encoder.encode(sseEvent('error', { message: '所有候选模型均调用失败，请检查 API Key、端点与额度' })))
+      ctrl.enqueue(encoder.encode(sseEvent('error', { message: `所有候选模型均调用失败：${failures.slice(0, 4).join('；')}`.slice(0, 600) })))
       ctrl.close()
     },
   })

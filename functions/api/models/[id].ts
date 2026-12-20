@@ -38,13 +38,21 @@ export const onRequestPut: Ctx = async ({ request, env, params }) => {
   const temperature = Math.min(2, Math.max(0, num(body.temperature, existing.temperature)))
   const supports_stream = body.supports_stream === undefined ? existing.supports_stream : (body.supports_stream ? 1 : 0)
 
+  // 改了配置（地址/模型/协议/Key，或从禁用改回启用）就清掉旧的失败计数与冷却，立即恢复可用
+  const configChanged = enc !== null
+    || base_url !== existing.base_url
+    || model_id !== existing.model_id
+    || protocol !== existing.protocol
+    || (!existing.enabled && enabled === 1)
+  const resetHealth = configChanged ? ', fail_count=0, cooldown_until=0, last_error=\'\'' : ''
+
   if (enc !== null) {
     await env.DB.prepare(
-      `UPDATE models SET name=?, base_url=?, api_key_enc=?, model_id=?, protocol=?, priority=?, enabled=?, max_context=?, temperature=?, supports_stream=?, updated_at=? WHERE id=?`
+      `UPDATE models SET name=?, base_url=?, api_key_enc=?, model_id=?, protocol=?, priority=?, enabled=?, max_context=?, temperature=?, supports_stream=?, updated_at=?${resetHealth} WHERE id=?`
     ).bind(name, base_url, enc, model_id, protocol, priority, enabled, max_context, temperature, supports_stream, Date.now(), id).run()
   } else {
     await env.DB.prepare(
-      `UPDATE models SET name=?, base_url=?, model_id=?, protocol=?, priority=?, enabled=?, max_context=?, temperature=?, supports_stream=?, updated_at=? WHERE id=?`
+      `UPDATE models SET name=?, base_url=?, model_id=?, protocol=?, priority=?, enabled=?, max_context=?, temperature=?, supports_stream=?, updated_at=?${resetHealth} WHERE id=?`
     ).bind(name, base_url, model_id, protocol, priority, enabled, max_context, temperature, supports_stream, Date.now(), id).run()
   }
   return json({ ok: true })

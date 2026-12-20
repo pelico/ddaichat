@@ -1,6 +1,6 @@
 'use strict'
 
-const APP_VERSION = 'v2026-12-21.4 (40efe9a+)'
+const APP_VERSION = 'v2026-12-21.5 (a775eb4+)'
 const $ = (id) => document.getElementById(id)
 const state = {
   conversations: [],
@@ -9,6 +9,7 @@ const state = {
   currentModel: 'auto',
   streaming: false,
   abort: null,
+  serverSkew: 0, // 服务器时间 - 本机时间，用于准确显示冷却倒计时
 }
 let editingId = null
 let testCreatedId = null // 添加模式下「测试连接」临时创建的模型，保存时复用/清理
@@ -74,6 +75,118 @@ function md(text) {
   return DOMPurify.sanitize(marked.parse(text || '', { breaks: true, gfm: true }))
 }
 
+/* ---------- 模型健康状态（冷却/失败/顺序） ---------- */
+function serverNow() { return Date.now() + (state.serverSkew || 0) }
+
+function fmtCountdown(ms) {
+  const total = Math.max(1, Math.ceil(ms / 1000))
+  const m = Math.floor(total / 60)
+  const sec = total % 60
+  return m ? `${m}:${String(sec).padStart(2, '0')}` : `${sec} 秒`
+}
+
+function modelHealth(m) {
+  const remain = Math.max(0, (m.cooldown_until || 0) - serverNow())
+  if (!m.enabled) return { key: 'off', badge: '已禁用', remaining: 0, cooling: false }
+  if (remain > 0) return { key: 'cool', badge: `冷却中 剩 ${fmtCountdown(remain)}`, remaining: remain, cooling: true }
+  return { key: 'ok', badge: '可用', remaining: 0, cooling: false }
+}
+
+// Auto 模式实际调用顺序：仅统计启用的模型（含冷却中的），与后端 ORDER BY priority 一致
+function autoOrderMap() {
+  const map = new Map()
+  let n = 0
+  for (const m of state.models) if (m.enabled) map.set(m.id, ++n)
+  return map
+}
+
+function autoSummary() {
+  const enabled = state.models.filter((m) => m.enabled)
+  const cooling = enabled.filter((m) => modelHealth(m).cooling).length
+  return { enabled: enabled.length, cooling, available: enabled.length - cooling, disabled: state.models.length - enabled.length }
+}
+
+function autoLabel() {
+  const s = autoSummary()
+  if (!s.enabled) return 'Auto 自动（无可用模型）'
+  return `Auto 自动（${s.available} 可用${s.cooling ? `，${s.cooling} 冷却` : ''}${s.disabled ? `，${s.disabled} 禁用` : ''}）`
+}
+
+function healthDetailHtml(m, h) {
+  const parts = []
+  if (h.cooling) {
+    parts.push(`冷却至 <b>${new Date(m.cooldown_until).toLocaleTimeString()}</b>（约剩 ${fmtCountdown(h.remaining)}）`)
+    if (m.fail_count) parts.push(`连续失败 <b>${m.fail_count}</b> 次`)
+  } else if (m.enabled && m.fail_count > 0) {
+    parts.push(`曾连续失败 <b>${m.fail_count}</b> 次；冷却已结束，下次调用自动重试`)
+  }
+  if (m.last_error) parts.push(`最近错误：<b>${escapeHtml(m.last_error)}</b>`)
+  return parts.join(' · ')
+}
+
+// 刷新下拉框状态、底栏提示、设置页模型卡片倒计时（每秒调用；冷却到期自动恢复可用）
+function refreshHealthUI() {
+  const sel = $('model-select')
+  const order = autoOrderMap()
+  if (sel) {
+    const autoOpt = sel.querySelector('option[value="auto"]')
+    if (autoOpt) autoOpt.textContent = autoLabel()
+    for (const opt of sel.querySelectorAll('option[data-model-id]')) {
+      const m = state.models.find((x) => x.id === opt.dataset.modelId)
+      if (!m) continue
+      const h = modelHealth(m)
+      const seq = order.get(m.id)
+      const prefix = seq ? `#${seq} ` : ''
+      if (h.key === 'ok') {
+        opt.textContent = `${prefix}${m.name}${m.fail_count > 0 ? '（上次失败，待验证）' : ''}`
+      } else {
+        opt.textContent = `${prefix}${m.name}（${h.badge}）`
+      }
+      opt.disabled = h.key !== 'ok'
+    }
+    // 当前选中的模型进入冷却/被禁用 → 自动改用 Auto，避免发送时直接报错
+    if (state.currentModel !== 'auto') {
+      const cur = state.models.find((m) => m.id === state.currentModel)
+      if (cur && modelHealth(cur).key !== 'ok') {
+        toast(`模型「${cur.name}」${modelHealth(cur).badge}，已切换到 Auto`)
+        state.currentModel = 'auto'
+        sel.value = 'auto'
+      }
+    }
+    const selected = sel.options[sel.selectedIndex]
+    sel.title = selected ? selected.textContent : ''
+  }
+  const s = autoSummary()
+  const status = $('status-model')
+  if (status) {
+    if (!state.models.length) status.textContent = '未配置模型'
+    else if (!s.enabled) status.textContent = '所有模型已禁用'
+    else if (!s.available) status.textContent = `全部 ${s.cooling} 个模型冷却中，请稍候`
+    else status.textContent = `${s.available}/${s.enabled} 个模型可用${s.cooling ? `，${s.cooling} 个冷却中` : ''}`
+  }
+  for (const card of document.querySelectorAll('.model-card[data-model-id]')) {
+    const m = state.models.find((x) => x.id === card.dataset.modelId)
+    if (!m) continue
+    const h = modelHealth(m)
+    const badge = card.querySelector('[data-health-badge]')
+    if (badge) {
+      badge.textContent = h.badge
+      badge.className = `mc-badge ${h.key === 'ok' ? 'health-ok' : h.key === 'cool' ? 'health-cool' : 'health-off'}`
+    }
+    const detail = card.querySelector('[data-health-detail]')
+    if (detail) detail.innerHTML = healthDetailHtml(m, h)
+  }
+}
+
+let healthTicker = null
+function startHealthTicker() {
+  if (healthTicker) return
+  healthTicker = setInterval(() => {
+    if (document.hidden || !state.models.length) return
+    refreshHealthUI()
+  }, 1000)
+}
+
 /* ---------- 登录 ---------- */
 async function init() {
   bindEvents()
@@ -119,27 +232,38 @@ async function loadModels() {
   const res = await api('/api/models')
   if (!res.ok) return
   state.models = res.data.models || []
+  if (typeof res.data.now === 'number') state.serverSkew = res.data.now - Date.now()
   const sel = $('model-select')
-  sel.innerHTML = ''
-  const auto = document.createElement('option')
-  auto.value = 'auto'
-  auto.textContent = `Auto 自动（${state.models.filter((m) => m.enabled).length} 个可用）`
-  sel.appendChild(auto)
-  for (const m of state.models) {
-    const opt = document.createElement('option')
-    opt.value = m.id
-    opt.textContent = m.enabled ? m.name : `${m.name}（已禁用）`
-    opt.disabled = !m.enabled
-    sel.appendChild(opt)
+  if (sel) {
+    sel.innerHTML = ''
+    const auto = document.createElement('option')
+    auto.value = 'auto'
+    sel.appendChild(auto)
+    for (const m of state.models) {
+      const opt = document.createElement('option')
+      opt.value = m.id
+      opt.dataset.modelId = m.id
+      sel.appendChild(opt)
+    }
+    const cur = state.models.find((m) => m.id === state.currentModel)
+    if (!cur || modelHealth(cur).key !== 'ok') {
+      if (cur && modelHealth(cur).cooling) toast(`模型「${cur.name}」${modelHealth(cur).badge}，已切换到 Auto`)
+      state.currentModel = 'auto'
+    }
+    sel.value = state.currentModel
   }
-  if (!state.models.find((m) => m.id === state.currentModel && m.enabled)) state.currentModel = 'auto'
-  sel.value = state.currentModel
-  const online = state.models.filter((m) => m.enabled).length
-  $('status-model').textContent = online ? `${online} 个模型可用` : '未配置模型'
+  startHealthTicker()
+  refreshHealthUI()
+  if (sel) {
+    const selected = sel.options[sel.selectedIndex]
+    sel.title = selected ? selected.textContent : ''
+  }
 }
 
 on('model-select', 'change', (e) => {
   state.currentModel = e.target.value
+  const selected = e.target.options[e.target.selectedIndex]
+  e.target.title = selected ? selected.textContent : ''
 })
 
 /* ---------- 会话 ---------- */
@@ -274,6 +398,7 @@ async function send() {
   let full = ''
   let gotMeta = false
   let gotError = false
+  const skippedModels = []
 
   // 流式输出节流：合并高频 delta，最多每 80ms 重渲染一次 Markdown
   let renderTimer = null
@@ -331,8 +456,23 @@ async function send() {
         if (event === 'meta') {
           gotMeta = true
           if (data.conversationId) state.currentId = data.conversationId
-          nameEl.innerHTML = `助手 <span class="msg-model">· ${escapeHtml(data.model)}</span>`
+          const skipped = skippedModels.length
+            ? ` <span class="msg-model-switch">（已自动跳过 ${escapeHtml(skippedModels.join('、'))}）</span>`
+            : ''
+          nameEl.innerHTML = `助手 <span class="msg-model">· ${escapeHtml(data.model)}</span>${skipped}`
+        } else if (event === 'retry') {
+          // 候选模型失败、即将切换：给出即时提示，避免用户以为卡住
+          if (data.failed) skippedModels.push(data.failed)
+          if (!full && !gotError) {
+            const reason = data.reason ? `（${escapeHtml(String(data.reason).slice(0, 160))}）` : ''
+            const nextText = data.next
+              ? `，正在切换到「${escapeHtml(data.next)}」…`
+              : '，没有更多候选模型…'
+            contentEl.innerHTML = `<div class="msg-retry">模型「${escapeHtml(data.failed || '')}」调用失败${reason}${nextText}</div>`
+            scrollBottom()
+          }
         } else if (event === 'delta') {
+          if (!full) contentEl.innerHTML = '' // 清掉切换提示，开始输出正文
           full += data.text || ''
           contentEl.classList.add('cursor-blink')
           scheduleRender()
@@ -379,6 +519,8 @@ async function send() {
     $('send-btn').disabled = false
     $('send-btn').classList.remove('hidden')
     $('stop-btn').classList.add('hidden')
+    // 刷新模型健康状态（失败/冷却/切换后的可用性）
+    await loadModels()
     // conversation_id 已由 meta 事件回填，无需再猜测最新会话
     await loadConversations()
     renderConversations()
@@ -412,14 +554,19 @@ function renderModelCards() {
     box.innerHTML = '<div class="conv-empty">还没有配置模型，点击右上角添加</div>'
     return
   }
+  const order = autoOrderMap()
   for (const m of state.models) {
-    const cooling = m.cooldown_until > Date.now()
+    const h = modelHealth(m)
+    const seq = order.get(m.id)
+    const badgeClass = h.key === 'ok' ? 'health-ok' : h.key === 'cool' ? 'health-cool' : 'health-off'
     const card = document.createElement('div')
     card.className = 'model-card' + (m.enabled ? '' : ' off')
+    card.dataset.modelId = m.id
     card.innerHTML = `
       <div class="model-card-top">
+        <span class="mc-badge mc-order" title="Auto 模式按此顺序尝试">${seq ? `第 ${seq} 顺位` : '不参与 Auto'}</span>
         <span class="mc-name">${escapeHtml(m.name)}</span>
-        <span class="mc-badge ${m.enabled ? (cooling ? 'health-cool' : 'health-ok') : ''}">${m.enabled ? (cooling ? '冷却中' : '可用') : '已禁用'}</span>
+        <span class="mc-badge ${badgeClass}" data-health-badge>${h.badge}</span>
         <span class="mc-badge">优先级 ${m.priority}</span>
         <div class="mc-actions">
           <button class="icon-btn edit" title="编辑"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7M18.5 2.5a2.12 2.12 0 0 1 3 3L12 15l-4 1 1-4z"/></svg></button>
@@ -433,8 +580,8 @@ function renderModelCards() {
         <div>温度 <b>${m.temperature}</b></div>
         <div>流式 <b>${m.supports_stream ? '是' : '否'}</b></div>
         <div>接口 <b>${escapeHtml(m.base_url)}</b></div>
-        ${cooling ? `<div>冷却至 <b>${new Date(m.cooldown_until).toLocaleTimeString()}</b></div>` : ''}
-      </div>`
+      </div>
+      <div class="model-health" data-health-detail>${healthDetailHtml(m, h)}</div>`
     card.querySelector('.edit').onclick = () => openModal(m)
     card.querySelector('.del').onclick = async () => {
       if (!confirm(`确定删除模型「${m.name}」？`)) return
@@ -443,6 +590,7 @@ function renderModelCards() {
     }
     box.appendChild(card)
   }
+  refreshHealthUI()
 }
 
 on('save-system-btn', 'click', () => {

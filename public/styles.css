@@ -141,6 +141,8 @@ a { color: var(--accent-2); }
 .cursor-blink::after { content: ''; display: inline-block; width: 7px; height: 15px; background: var(--accent-2); vertical-align: text-bottom; margin-left: 2px; animation: blink 1s steps(2) infinite; }
 .msg-error { color: var(--danger); margin-top: 8px; font-size: 13px; }
 .msg-stopped { color: var(--text-dim); margin-top: 8px; font-size: 12px; }
+.msg-retry { color: var(--text-dim); font-size: 13px; line-height: 1.6; }
+.msg-model-switch { color: var(--text-dim); font-size: 12px; }
 @keyframes blink { 50% { opacity: 0; } }
 
 /* ---------- 输入 ---------- */
@@ -187,9 +189,14 @@ a { color: var(--accent-2); }
 .model-card-top .mc-badge { font-size: 11px; padding: 2px 8px; border-radius: 20px; background: var(--surface-2); color: var(--text-dim); }
 .model-card-top .mc-badge.health-ok { color: var(--success); }
 .model-card-top .mc-badge.health-cool { color: var(--accent-2); }
+.model-card-top .mc-badge.health-off { color: var(--text-dim); }
+.model-card-top .mc-badge.mc-order { color: var(--text-dim); background: var(--surface-2); }
 .model-card-top .mc-actions { margin-left: auto; display: flex; gap: 4px; }
 .model-card-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 6px 16px; font-size: 13px; color: var(--text-dim); }
 .model-card-grid b { color: var(--text); font-weight: 500; word-break: break-all; }
+.model-health { margin-top: 10px; padding-top: 8px; border-top: 1px dashed var(--border); font-size: 12px; line-height: 1.6; color: var(--text-dim); word-break: break-all; }
+.model-health:empty { display: none; }
+.model-health b { color: var(--text); font-weight: 500; }
 .settings-section h3 { font-size: 15px; margin-bottom: 10px; }
 .settings-section textarea {
   width: 100%; background: var(--surface); border: 1px solid var(--border); border-radius: 10px;

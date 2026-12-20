@@ -7,7 +7,8 @@ import type { Env } from '../../../lib/types'
 export const onRequestGet: PagesFunction<Env> = async ({ env }) => {
   const models = await getModels(env)
   const safe = models.map(({ api_key, ...rest }) => ({ ...rest, has_key: !!api_key }))
-  return json({ models: safe })
+  // now 用于前端按服务器时间计算冷却剩余时间，避免本机时钟偏差
+  return json({ models: safe, now: Date.now() })
 }
 
 // POST /api/models - 新增模型
