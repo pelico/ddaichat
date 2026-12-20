@@ -1,6 +1,6 @@
 'use strict'
 
-const APP_VERSION = 'v2026-12-21.3 (aab44f4+)'
+const APP_VERSION = 'v2026-12-21.4 (40efe9a+)'
 const $ = (id) => document.getElementById(id)
 const state = {
   conversations: [],
@@ -453,7 +453,7 @@ on('save-system-btn', 'click', () => {
 /* ---------- 模型弹窗 ---------- */
 on('add-model-btn', 'click', () => openModal(null))
 on('modal-close', 'click', closeModal)
-on('model-modal', 'click', (e) => { if (e.target === $('model-modal')) closeModal() })
+// 点击弹窗外遮罩不关闭，避免误触丢失正在填写的内容（只通过右上角 × 关闭）
 
 function openModal(model) {
   editingId = model ? model.id : null
