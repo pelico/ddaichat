@@ -265,8 +265,25 @@ export function streamChat(
 
       let metaSent = false
       const failures: string[] = []
+      // 告知前端本次尝试队列及被跳过的模型（冷却中/已禁用），便于展示退避进度与等待预期
+      ctrl.enqueue(encoder.encode(sseEvent('plan', {
+        candidates: candidates.map((m) => ({ id: m.id, name: m.name })),
+        skipped: [
+          ...cooling.map((m) => ({ name: m.name, reason: 'cooling', remainingMs: Math.max(1, m.cooldown_until - now) })),
+          ...models.filter((m) => !m.enabled).map((m) => ({ name: m.name, reason: 'disabled' })),
+        ],
+        firstTimeoutMs: FIRST_TOKEN_TIMEOUT_MS,
+        startedAt: Date.now(),
+      })))
       for (let i = 0; i < candidates.length; i++) {
         const model = candidates[i]
+        ctrl.enqueue(encoder.encode(sseEvent('attempt', {
+          model: model.name,
+          modelId: model.id,
+          index: i + 1,
+          total: candidates.length,
+          startedAt: Date.now(),
+        })))
         if (hooks.onAttempt) await hooks.onAttempt(model.name)
         // 每个模型按自己的 max_context 裁剪上下文
         const modelMessages = trimMessages(messages, model.max_context)
@@ -304,8 +321,10 @@ export function streamChat(
         const next = candidates[i + 1]
         ctrl.enqueue(encoder.encode(sseEvent('retry', {
           failed: model.name,
+          failedId: model.id,
           reason: result.reason.slice(0, 160),
           next: next ? next.name : '',
+          nextId: next ? next.id : '',
           remaining: candidates.length - i - 1,
         })))
         // 然后切换到下一个模型

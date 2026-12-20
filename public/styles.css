@@ -141,7 +141,14 @@ a { color: var(--accent-2); }
 .cursor-blink::after { content: ''; display: inline-block; width: 7px; height: 15px; background: var(--accent-2); vertical-align: text-bottom; margin-left: 2px; animation: blink 1s steps(2) infinite; }
 .msg-error { color: var(--danger); margin-top: 8px; font-size: 13px; }
 .msg-stopped { color: var(--text-dim); margin-top: 8px; font-size: 12px; }
-.msg-retry { color: var(--text-dim); font-size: 13px; line-height: 1.6; }
+.wait-box { color: var(--text-dim); font-size: 13px; line-height: 1.75; }
+.wait-head { color: var(--text); font-size: 14px; word-break: break-word; }
+.wait-switch { color: var(--accent-2); }
+.wait-timer { color: var(--accent-2); font-variant-numeric: tabular-nums; }
+.wait-queue, .wait-skipped, .wait-note { font-size: 12px; word-break: break-all; }
+.wait-cur { color: var(--accent-2); font-weight: 600; }
+.wait-failed { opacity: .8; }
+.wait-arrow { opacity: .6; }
 .msg-model-switch { color: var(--text-dim); font-size: 12px; }
 @keyframes blink { 50% { opacity: 0; } }
 

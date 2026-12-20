@@ -1,6 +1,6 @@
 'use strict'
 
-const APP_VERSION = 'v2026-12-21.6 (4c61fd2+)'
+const APP_VERSION = 'v2026-12-21.7 (2d24d88+)'
 const $ = (id) => document.getElementById(id)
 const state = {
   conversations: [],
@@ -414,6 +414,65 @@ async function send() {
     }, Math.max(0, RENDER_INTERVAL - (Date.now() - lastRender)))
   }
 
+  // 等待 / 退避状态面板：尝试顺序、当前模型、已等待秒数、跳过原因与每次失败记录
+  let planInfo = null
+  let attemptInfo = null
+  let switchInfo = null
+  const failedReasons = []
+  const requestStart = Date.now()
+  let waitTicker = null
+  const stopWaitTicker = () => {
+    if (waitTicker) { clearInterval(waitTicker); waitTicker = null }
+  }
+  const renderWait = () => {
+    if (full || gotError) return
+    const now = Date.now()
+    const totalWait = Math.max(0, Math.round((now - requestStart) / 1000))
+    const rows = []
+    if (switchInfo) {
+      const reason = switchInfo.reason ? `（${escapeHtml(String(switchInfo.reason).slice(0, 160))}）` : ''
+      const nextText = switchInfo.next
+        ? `，正在切换到「${escapeHtml(switchInfo.next)}」…`
+        : '，没有更多候选模型…'
+      rows.push(`<div class="wait-head wait-switch">模型「${escapeHtml(switchInfo.failed || '')}」调用失败${reason}${nextText}</div>`)
+      rows.push(`<div class="wait-timer">已等待 ${totalWait} 秒</div>`)
+    } else if (attemptInfo) {
+      const multi = planInfo && Array.isArray(planInfo.candidates) && planInfo.candidates.length > 1
+      const limitSec = Math.max(1, Math.round((planInfo && planInfo.firstTimeoutMs ? planInfo.firstTimeoutMs : 60000) / 1000))
+      const posText = multi ? `第 ${attemptInfo.index}/${attemptInfo.total} 个，首段最多等 ${limitSec} 秒` : `首段最多等 ${limitSec} 秒`
+      const cur = Math.max(0, Math.round((now - attemptInfo.startedAt) / 1000))
+      rows.push(`<div class="wait-head">正在等待模型「${escapeHtml(attemptInfo.model)}」响应（${posText}）</div>`)
+      rows.push(`<div class="wait-timer">已等待 ${totalWait} 秒（当前模型 ${cur} 秒）</div>`)
+    } else {
+      rows.push(`<div class="wait-head">正在准备请求…</div>`)
+      rows.push(`<div class="wait-timer">已等待 ${totalWait} 秒</div>`)
+    }
+    if (planInfo && Array.isArray(planInfo.candidates) && planInfo.candidates.length) {
+      const curId = attemptInfo && !switchInfo ? attemptInfo.modelId : ''
+      const queue = planInfo.candidates.map((c, i) => {
+        if (failedReasons[i] !== undefined) {
+          return `<span class="wait-failed">${escapeHtml(c.name)}（失败：${escapeHtml(failedReasons[i])}）</span>`
+        }
+        if (curId && c.id === curId) return `<b class="wait-cur">${escapeHtml(c.name)}</b>`
+        return escapeHtml(c.name)
+      }).join(' <span class="wait-arrow">→</span> ')
+      rows.push(`<div class="wait-queue">尝试顺序：${queue}</div>`)
+    }
+    if (planInfo && Array.isArray(planInfo.skipped) && planInfo.skipped.length) {
+      const skipped = planInfo.skipped.map((sk) =>
+        `${escapeHtml(sk.name)}（${sk.reason === 'cooling' ? `冷却中，剩 ${fmtCountdown(sk.remainingMs || 0)}` : '已禁用'}）`
+      ).join('、')
+      rows.push(`<div class="wait-skipped">已跳过：${skipped}</div>`)
+    }
+    if (planInfo && Array.isArray(planInfo.candidates) && planInfo.candidates.length > 1) {
+      rows.push(`<div class="wait-note">失败的模型会进入冷却并自动切换下一个；单个模型最多等待首段响应约 ${Math.round((planInfo.firstTimeoutMs || 60000) / 1000)} 秒</div>`)
+    }
+    contentEl.innerHTML = `<div class="wait-box">${rows.join('')}</div>`
+    scrollBottom()
+  }
+  renderWait()
+  waitTicker = setInterval(renderWait, 1000)
+
   const controller = new AbortController()
   state.abort = controller
 
@@ -453,26 +512,46 @@ async function send() {
         if (!dataLine) continue
         let data
         try { data = JSON.parse(dataLine) } catch { continue }
-        if (event === 'meta') {
+        if (event === 'plan') {
+          planInfo = data
+          renderWait()
+        } else if (event === 'attempt') {
+          attemptInfo = {
+            model: data.model || '',
+            modelId: data.modelId || '',
+            index: data.index || 1,
+            total: data.total || 1,
+            startedAt: Date.now(),
+          }
+          switchInfo = null
+          renderWait()
+        } else if (event === 'meta') {
           gotMeta = true
+          stopWaitTicker()
           if (data.conversationId) state.currentId = data.conversationId
           const skipped = skippedModels.length
             ? ` <span class="msg-model-switch">（已自动跳过 ${escapeHtml(skippedModels.join('、'))}）</span>`
             : ''
           nameEl.innerHTML = `助手 <span class="msg-model">· ${escapeHtml(data.model)}</span>${skipped}`
         } else if (event === 'retry') {
-          // 候选模型失败、即将切换：给出即时提示，避免用户以为卡住
+          // 候选模型失败、即将切换：记录失败原因并更新等待面板
           if (data.failed) skippedModels.push(data.failed)
-          if (!full && !gotError) {
-            const reason = data.reason ? `（${escapeHtml(String(data.reason).slice(0, 160))}）` : ''
-            const nextText = data.next
-              ? `，正在切换到「${escapeHtml(data.next)}」…`
-              : '，没有更多候选模型…'
-            contentEl.innerHTML = `<div class="msg-retry">模型「${escapeHtml(data.failed || '')}」调用失败${reason}${nextText}</div>`
-            scrollBottom()
+          switchInfo = {
+            failed: data.failed || '',
+            failedId: data.failedId || '',
+            reason: data.reason || '',
+            next: data.next || '',
           }
+          if (planInfo && Array.isArray(planInfo.candidates)) {
+            const at = planInfo.candidates.findIndex((c) => c.id === data.failedId || c.name === data.failed)
+            if (at >= 0) failedReasons[at] = String(data.reason || '调用失败').slice(0, 120)
+          }
+          if (!full && !gotError) renderWait()
         } else if (event === 'delta') {
-          if (!full) contentEl.innerHTML = '' // 清掉切换提示，开始输出正文
+          if (!full) {
+            stopWaitTicker()
+            contentEl.innerHTML = '' // 清掉等待/切换提示，开始输出正文
+          }
           full += data.text || ''
           contentEl.classList.add('cursor-blink')
           scheduleRender()
@@ -480,6 +559,7 @@ async function send() {
           if (!gotMeta) nameEl.innerHTML = `助手 <span class="msg-model">· ${escapeHtml(data.model)}</span>`
         } else if (event === 'error') {
           gotError = true
+          stopWaitTicker()
           if (renderTimer) { clearTimeout(renderTimer); renderTimer = null }
           contentEl.classList.remove('cursor-blink')
           const errMsg = escapeHtml(data.message || '出错了')
@@ -500,6 +580,7 @@ async function send() {
         : '<span style="color:var(--text-dim)">（无回复内容）</span>'
     }
   } catch (e) {
+    stopWaitTicker()
     if (renderTimer) { clearTimeout(renderTimer); renderTimer = null }
     contentEl.classList.remove('cursor-blink')
     if (e.name === 'AbortError') {
@@ -513,6 +594,7 @@ async function send() {
       toast(e.message)
     }
   } finally {
+    stopWaitTicker()
     if (renderTimer) { clearTimeout(renderTimer); renderTimer = null }
     state.streaming = false
     state.abort = null
