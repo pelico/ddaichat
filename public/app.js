@@ -1,0 +1,487 @@
+'use strict'
+
+const $ = (id) => document.getElementById(id)
+const state = {
+  conversations: [],
+  currentId: '',
+  models: [],
+  currentModel: 'auto',
+  streaming: false,
+  abort: null,
+}
+
+function toast(msg) {
+  const el = $('toast')
+  el.textContent = msg
+  el.classList.add('show')
+  clearTimeout(toast._t)
+  toast._t = setTimeout(() => el.classList.remove('show'), 2600)
+}
+
+async function api(path, options = {}) {
+  const resp = await fetch(path, {
+    credentials: 'same-origin',
+    ...options,
+    headers: { 'Content-Type': 'application/json', ...(options.headers || {}) },
+  })
+  let data = {}
+  try { data = await resp.json() } catch { /* ignore */ }
+  return { ok: resp.ok, status: resp.status, data }
+}
+
+function escapeHtml(s) {
+  const div = document.createElement('div')
+  div.textContent = s
+  return div.innerHTML
+}
+
+function md(text) {
+  if (typeof marked === 'undefined') return escapeHtml(text)
+  const raw = marked.parse(text || '', { breaks: true, gfm: true })
+  return typeof DOMPurify !== 'undefined' ? DOMPurify.sanitize(raw) : raw
+}
+
+/* ---------- 登录 ---------- */
+async function init() {
+  bindEvents()
+  const { data } = await api('/api/auth/status')
+  if (data.authenticated) {
+    enterApp()
+  } else {
+    $('login-view').classList.remove('hidden')
+  }
+}
+
+$('login-form').addEventListener('submit', async (e) => {
+  e.preventDefault()
+  const btn = $('login-btn')
+  const err = $('login-error')
+  err.textContent = ''
+  btn.disabled = true
+  btn.textContent = '进入中…'
+  const res = await api('/api/auth/login', {
+    method: 'POST',
+    body: JSON.stringify({ password: $('login-password').value }),
+  })
+  btn.disabled = false
+  btn.textContent = '进入'
+  if (res.ok) enterApp()
+  else err.textContent = res.data.error || '登录失败'
+})
+
+async function enterApp() {
+  $('login-view').classList.add('hidden')
+  $('app').classList.remove('hidden')
+  await Promise.all([loadModels(), loadConversations()])
+}
+
+$('logout-btn').addEventListener('click', async () => {
+  await api('/api/auth/logout', { method: 'POST' })
+  location.reload()
+})
+
+/* ---------- 模型 ---------- */
+async function loadModels() {
+  const res = await api('/api/models')
+  if (!res.ok) return
+  state.models = res.data.models || []
+  const sel = $('model-select')
+  sel.innerHTML = ''
+  const auto = document.createElement('option')
+  auto.value = 'auto'
+  auto.textContent = `Auto 自动（${state.models.filter((m) => m.enabled).length} 个可用）`
+  sel.appendChild(auto)
+  for (const m of state.models) {
+    const opt = document.createElement('option')
+    opt.value = m.id
+    opt.textContent = m.enabled ? m.name : `${m.name}（已禁用）`
+    opt.disabled = !m.enabled
+    sel.appendChild(opt)
+  }
+  if (!state.models.find((m) => m.id === state.currentModel && m.enabled)) state.currentModel = 'auto'
+  sel.value = state.currentModel
+  const online = state.models.filter((m) => m.enabled).length
+  $('status-model').textContent = online ? `${online} 个模型可用` : '未配置模型'
+}
+
+$('model-select').addEventListener('change', (e) => {
+  state.currentModel = e.target.value
+})
+
+/* ---------- 会话 ---------- */
+async function loadConversations() {
+  const res = await api('/api/conversations')
+  if (!res.ok) return
+  state.conversations = res.data.conversations || []
+  renderConversations()
+}
+
+function renderConversations() {
+  const list = $('conv-list')
+  list.innerHTML = ''
+  if (!state.conversations.length) {
+    list.innerHTML = '<div class="conv-empty">还没有对话，点击上方 + 新建</div>'
+    return
+  }
+  for (const c of state.conversations) {
+    const item = document.createElement('div')
+    item.className = 'conv-item' + (c.id === state.currentId ? ' active' : '')
+    item.innerHTML = `
+      <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" style="flex-shrink:0;opacity:.7"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
+      <span class="conv-title">${escapeHtml(c.title)}</span>
+      <button class="conv-del" title="删除">
+        <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 6h18M8 6V4h8v2M19 6l-1 14H6L5 6"/></svg>
+      </button>`
+    item.querySelector('.conv-title').onclick = () => openConversation(c.id)
+    item.querySelector('.conv-del').onclick = async (e) => {
+      e.stopPropagation()
+      if (!confirm('确定删除这个对话？')) return
+      await api(`/api/conversations/${c.id}`, { method: 'DELETE' })
+      if (state.currentId === c.id) newChat()
+      await loadConversations()
+    }
+    list.appendChild(item)
+  }
+}
+
+$('new-chat-btn').addEventListener('click', () => newChat())
+function newChat() {
+  if (state.streaming) { toast('请先等待当前回复完成'); return }
+  state.currentId = ''
+  $('messages').innerHTML = `
+    <div class="empty-state" id="empty-state">
+      <div class="empty-logo"><svg viewBox="0 0 24 24" width="44" height="44" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M12 3a4 4 0 0 1 4 4v1a4 4 0 0 1-2 3.46A4 4 0 0 1 16 18v.5a3.5 3.5 0 0 1-3.5 3.5h-1A3.5 3.5 0 0 1 8 18.5V18a4 4 0 0 1 2-3.46A4 4 0 0 1 8 11.5V11a4 4 0 0 1 4-4h.5"/></svg></div>
+      <h2>有什么可以帮你？</h2>
+      <p>输入消息开始对话，Auto 模式会自动选择可用模型</p>
+    </div>`
+  $('head-title').textContent = '新对话'
+  renderConversations()
+  closeSidebar()
+  $('composer').focus()
+}
+
+async function openConversation(id) {
+  if (state.streaming) { toast('请先等待当前回复完成'); return }
+  const res = await api(`/api/conversations/${id}`)
+  if (!res.ok) { toast('加载失败'); return }
+  state.currentId = id
+  $('head-title').textContent = res.data.conversation.title
+  renderMessages(res.data.messages || [])
+  renderConversations()
+  closeSidebar()
+}
+
+function renderMessages(messages) {
+  const box = $('messages')
+  box.innerHTML = ''
+  for (const m of messages) appendMessage(m.role, m.content, m.model_name, false)
+  scrollBottom()
+}
+
+function appendMessage(role, content, modelName = '', animate = false) {
+  const empty = $('empty-state')
+  if (empty) empty.remove()
+  const box = $('messages')
+  const div = document.createElement('div')
+  div.className = `msg ${role}`
+  const avatar = role === 'user' ? '我' : 'AI'
+  div.innerHTML = `
+    <div class="msg-avatar">${avatar}</div>
+    <div class="msg-body">
+      <div class="msg-name">${role === 'user' ? '你' : '助手'}${modelName ? ` <span class="msg-model">· ${escapeHtml(modelName)}</span>` : ''}</div>
+      <div class="msg-content"></div>
+    </div>`
+  const contentEl = div.querySelector('.msg-content')
+  contentEl.innerHTML = md(content)
+  if (role === 'assistant' && animate) contentEl.classList.add('cursor-blink')
+  box.appendChild(div)
+  scrollBottom()
+  return contentEl
+}
+
+function scrollBottom() {
+  const box = $('messages')
+  requestAnimationFrame(() => { box.scrollTop = box.scrollHeight })
+}
+
+/* ---------- 发送 ---------- */
+const composer = $('composer')
+composer.addEventListener('input', () => {
+  composer.style.height = 'auto'
+  composer.style.height = Math.min(composer.scrollHeight, 160) + 'px'
+})
+composer.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
+    e.preventDefault()
+    send()
+  }
+})
+$('send-btn').addEventListener('click', send)
+
+async function send() {
+  if (state.streaming) return
+  const content = composer.value.trim()
+  if (!content) return
+  if (!state.models.some((m) => m.enabled)) { toast('请先在设置里添加并启用模型'); return }
+
+  composer.value = ''
+  composer.style.height = 'auto'
+  state.streaming = true
+  $('send-btn').disabled = true
+
+  appendMessage('user', content)
+  const contentEl = appendMessage('assistant', '', '', true)
+  const nameEl = contentEl.parentElement.querySelector('.msg-name')
+  let full = ''
+  let gotMeta = false
+
+  const controller = new AbortController()
+  state.abort = controller
+
+  try {
+    const resp = await fetch('/api/chat', {
+      method: 'POST',
+      credentials: 'same-origin',
+      signal: controller.signal,
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        content,
+        conversation_id: state.currentId,
+        model_id: state.currentModel,
+        system: localStorage.getItem('dd_system') || '',
+      }),
+    })
+    if (!resp.ok) {
+      const data = await resp.json().catch(() => ({}))
+      throw new Error(data.error || `请求失败 (${resp.status})`)
+    }
+    const reader = resp.body.getReader()
+    const decoder = new TextDecoder()
+    let buffer = ''
+    while (true) {
+      const { done, value } = await reader.read()
+      if (done) break
+      buffer += decoder.decode(value, { stream: true })
+      let idx
+      while ((idx = buffer.indexOf('\n\n')) >= 0) {
+        const chunk = buffer.slice(0, idx)
+        buffer = buffer.slice(idx + 2)
+        let event = '', dataLine = ''
+        for (const line of chunk.split('\n')) {
+          if (line.startsWith('event:')) event = line.slice(6).trim()
+          if (line.startsWith('data:')) dataLine = line.slice(5).trim()
+        }
+        if (!dataLine) continue
+        let data
+        try { data = JSON.parse(dataLine) } catch { continue }
+        if (event === 'meta') {
+          gotMeta = true
+          if (data.conversationId) state.currentId = data.conversationId
+          nameEl.innerHTML = `助手 <span class="msg-model">· ${escapeHtml(data.model)}</span>`
+        } else if (event === 'delta') {
+          full += data.text || ''
+          contentEl.innerHTML = md(full)
+          contentEl.classList.add('cursor-blink')
+          scrollBottom()
+        } else if (event === 'done') {
+          if (!gotMeta) nameEl.innerHTML = `助手 <span class="msg-model">· ${escapeHtml(data.model)}</span>`
+        } else if (event === 'error') {
+          contentEl.classList.remove('cursor-blink')
+          contentEl.innerHTML = `<span style="color:var(--danger)">${escapeHtml(data.message || '出错了')}</span>`
+          toast(data.message || '调用失败')
+        }
+      }
+    }
+    contentEl.classList.remove('cursor-blink')
+    if (!full) contentEl.innerHTML = '<span style="color:var(--text-dim)">（无回复内容）</span>'
+  } catch (e) {
+    contentEl.classList.remove('cursor-blink')
+    if (e.name !== 'AbortError') {
+      contentEl.innerHTML = `<span style="color:var(--danger)">${escapeHtml(e.message)}</span>`
+      toast(e.message)
+    }
+  } finally {
+    state.streaming = false
+    state.abort = null
+    $('send-btn').disabled = false
+    // conversation_id 已由 meta 事件回填，无需再猜测最新会话
+    await loadConversations()
+    renderConversations()
+  }
+}
+
+/* ---------- 侧栏（手机） ---------- */
+function openSidebar() { $('sidebar').classList.add('open'); $('sidebar-overlay').classList.add('show') }
+function closeSidebar() { $('sidebar').classList.remove('open'); $('sidebar-overlay').classList.remove('show') }
+$('menu-btn').addEventListener('click', openSidebar)
+$('sidebar-overlay').addEventListener('click', closeSidebar)
+
+/* ---------- 设置 ---------- */
+$('settings-btn').addEventListener('click', () => {
+  $('app').querySelector('.chat-main').classList.add('hidden')
+  $('settings-view').classList.remove('hidden')
+  closeSidebar()
+  renderModelCards()
+  $('system-prompt').value = localStorage.getItem('dd_system') || ''
+})
+$('settings-back').addEventListener('click', () => {
+  $('settings-view').classList.add('hidden')
+  $('app').querySelector('.chat-main').classList.remove('hidden')
+  loadModels()
+})
+
+function renderModelCards() {
+  const box = $('model-cards')
+  box.innerHTML = ''
+  if (!state.models.length) {
+    box.innerHTML = '<div class="conv-empty">还没有配置模型，点击右上角添加</div>'
+    return
+  }
+  for (const m of state.models) {
+    const cooling = m.cooldown_until > Date.now()
+    const card = document.createElement('div')
+    card.className = 'model-card' + (m.enabled ? '' : ' off')
+    card.innerHTML = `
+      <div class="model-card-top">
+        <span class="mc-name">${escapeHtml(m.name)}</span>
+        <span class="mc-badge ${m.enabled ? (cooling ? 'health-cool' : 'health-ok') : ''}">${m.enabled ? (cooling ? '冷却中' : '可用') : '已禁用'}</span>
+        <span class="mc-badge">优先级 ${m.priority}</span>
+        <div class="mc-actions">
+          <button class="icon-btn edit" title="编辑"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7M18.5 2.5a2.12 2.12 0 0 1 3 3L12 15l-4 1 1-4z"/></svg></button>
+          <button class="icon-btn del" title="删除"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 6h18M8 6V4h8v2M19 6l-1 14H6L5 6"/></svg></button>
+        </div>
+      </div>
+      <div class="model-card-grid">
+        <div>协议 <b>${m.protocol === 'gemini' ? 'Gemini 原生' : 'OpenAI 兼容'}</b></div>
+        <div>模型 ID <b>${escapeHtml(m.model_id)}</b></div>
+        <div>上下文 <b>${m.max_context} 条</b></div>
+        <div>温度 <b>${m.temperature}</b></div>
+        <div>流式 <b>${m.supports_stream ? '是' : '否'}</b></div>
+        <div>接口 <b>${escapeHtml(m.base_url)}</b></div>
+        ${cooling ? `<div>冷却至 <b>${new Date(m.cooldown_until).toLocaleTimeString()}</b></div>` : ''}
+      </div>`
+    card.querySelector('.edit').onclick = () => openModal(m)
+    card.querySelector('.del').onclick = async () => {
+      if (!confirm(`确定删除模型「${m.name}」？`)) return
+      const res = await api(`/api/models/${m.id}`, { method: 'DELETE' })
+      if (res.ok) { toast('已删除'); await loadModels(); renderModelCards() }
+    }
+    box.appendChild(card)
+  }
+}
+
+$('save-system-btn').addEventListener('click', () => {
+  localStorage.setItem('dd_system', $('system-prompt').value.trim())
+  toast('系统提示词已保存到本机')
+})
+
+/* ---------- 模型弹窗 ---------- */
+let editingId = null
+$('add-model-btn').addEventListener('click', () => openModal(null))
+$('modal-close').addEventListener('click', closeModal)
+$('modal').addEventListener('click', (e) => { if (e.target === $('modal')) closeModal() })
+
+function openModal(model) {
+  editingId = model ? model.id : null
+  $('modal-title').textContent = model ? '编辑模型' : '添加模型'
+  $('f-name').value = model?.name || ''
+  $('f-protocol').value = model?.protocol || 'openai'
+  $('f-base').value = model?.base_url || ''
+  $('f-modelid').value = model?.model_id || ''
+  $('f-key').value = ''
+  $('f-key').placeholder = model ? '留空表示不修改' : 'API Key'
+  $('f-priority').value = model?.priority ?? 100
+  $('f-context').value = model?.max_context ?? 20
+  $('f-temp').value = model?.temperature ?? 0.7
+  $('f-temp-val').textContent = model?.temperature ?? 0.7
+  $('f-enabled').checked = model ? !!model.enabled : true
+  $('f-stream').checked = model ? !!model.supports_stream : true
+  $('modal-msg').textContent = ''
+  $('modal-msg').className = 'modal-msg'
+  $('modal').classList.remove('hidden')
+}
+
+function closeModal() { $('modal').classList.add('hidden') }
+$('f-temp').addEventListener('input', (e) => { $('f-temp-val').textContent = e.target.value })
+
+document.querySelector('[data-preset="gemini"]').addEventListener('click', () => {
+  $('f-protocol').value = 'openai'
+  $('f-base').value = 'https://generativelanguage.googleapis.com/v1beta/openai/'
+  $('f-modelid').value = 'gemini-2.5-flash'
+  $('modal-msg').textContent = '已填入 Google AI Studio 兼容配置，填入 API Key 即可'
+  $('modal-msg').className = 'modal-msg ok'
+})
+
+function collectForm() {
+  return {
+    name: $('f-name').value.trim(),
+    protocol: $('f-protocol').value,
+    base_url: $('f-base').value.trim(),
+    model_id: $('f-modelid').value.trim(),
+    api_key: $('f-key').value.trim(),
+    priority: Number($('f-priority').value) || 100,
+    max_context: Number($('f-context').value) || 20,
+    temperature: Number($('f-temp').value),
+    enabled: $('f-enabled').checked,
+    supports_stream: $('f-stream').checked,
+  }
+}
+
+$('modal-save').addEventListener('click', async () => {
+  const data = collectForm()
+  if (!data.name || !data.base_url || !data.model_id) {
+    $('modal-msg').textContent = '名称、接口地址、模型 ID 必填'
+    $('modal-msg').className = 'modal-msg err'
+    return
+  }
+  if (!editingId && !data.api_key) {
+    $('modal-msg').textContent = '请填写 API Key'
+    $('modal-msg').className = 'modal-msg err'
+    return
+  }
+  const res = editingId
+    ? await api(`/api/models/${editingId}`, { method: 'PUT', body: JSON.stringify(data) })
+    : await api('/api/models', { method: 'POST', body: JSON.stringify(data) })
+  if (res.ok) {
+    toast('保存成功')
+    closeModal()
+    await loadModels()
+    renderModelCards()
+  } else {
+    $('modal-msg').textContent = res.data.error || '保存失败'
+    $('modal-msg').className = 'modal-msg err'
+  }
+})
+
+$('modal-test').addEventListener('click', async () => {
+  const msg = $('modal-msg')
+  const data = collectForm()
+  if (!data.base_url || !data.model_id) {
+    msg.textContent = '请先填写接口地址和模型 ID'
+    msg.className = 'modal-msg err'
+    return
+  }
+  // 若正在编辑且未填 key，先保存再测试
+  let testId = editingId
+  if (editingId && data.api_key) {
+    const r = await api(`/api/models/${editingId}`, { method: 'PUT', body: JSON.stringify(data) })
+    if (!r.ok) { msg.textContent = r.data.error || '保存失败'; msg.className = 'modal-msg err'; return }
+  } else if (!editingId) {
+    if (!data.api_key) { msg.textContent = '请填写 API Key'; msg.className = 'modal-msg err'; return }
+    const r = await api('/api/models', { method: 'POST', body: JSON.stringify(data) })
+    if (!r.ok) { msg.textContent = r.data.error || '保存失败'; msg.className = 'modal-msg err'; return }
+    testId = r.data.id
+    editingId = testId
+  }
+  if (!testId) { msg.textContent = '请先保存模型'; msg.className = 'modal-msg err'; return }
+  msg.textContent = '测试中…'
+  msg.className = 'modal-msg'
+  const res = await api(`/api/models/${testId}/test`, { method: 'POST' })
+  msg.textContent = res.data.ok ? `✓ ${res.data.message}` : `✗ ${res.data.message}`
+  msg.className = 'modal-msg ' + (res.data.ok ? 'ok' : 'err')
+  await loadModels()
+})
+
+function bindEvents() { /* 事件在绑定时已注册，此函数保留扩展位 */ }
+
+init()

@@ -1,0 +1,14 @@
+{
+  "name": "ddaichat",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler pages dev public --compatibility-date=2026-12-20",
+    "deploy": "wrangler pages deploy public",
+    "db:init": "wrangler d1 execute ddaichat-db --file=./schema.sql --remote"
+  },
+  "devDependencies": {
+    "wrangler": "^4.40.0"
+  }
+}

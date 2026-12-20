@@ -1,0 +1,11 @@
+name = "ddaichat"
+compatibility_date = "2026-12-20"
+compatibility_flags = ["nodejs_compat"]
+pages_build_output_dir = "public"
+
+# D1 数据库：在 Cloudflare Dashboard 创建后，把 database_id 填到这里
+# 用 `npx wrangler d1 create ddaichat-db` 创建会自动生成配置
+[[d1_databases]]
+binding = "DB"
+database_name = "ddaichat-db"
+database_id = "REPLACE_WITH_YOUR_D1_DATABASE_ID"

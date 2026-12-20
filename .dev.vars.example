@@ -1,0 +1,2 @@
+APP_PASSWORD=请设置一个登录密码
+APP_SECRET=请生成一个长随机字符串可用openssl_rand_hex_32生成
