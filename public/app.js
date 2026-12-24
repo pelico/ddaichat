@@ -1,6 +1,6 @@
 'use strict'
 
-const APP_VERSION = 'v2026-12-21.9 (c108bf5+)'
+const APP_VERSION = 'v2026-12-24.1 (retry+)'
 const $ = (id) => document.getElementById(id)
 const state = {
   conversations: [],
@@ -374,27 +374,61 @@ on(composer, 'keydown', (e) => {
     send()
   }
 })
-on('send-btn', 'click', send)
+on('send-btn', 'click', () => send())
 on('stop-btn', 'click', () => {
   if (state.abort) state.abort.abort()
 })
+// 失败消息的「重试」按钮：事件委托，复用原用户消息与原消息气泡
+on('messages', 'click', (e) => {
+  const btn = e.target && e.target.closest && e.target.closest('.retry-btn')
+  if (!btn || !btn._retry || state.streaming) return
+  const msgEl = btn.closest('.msg.assistant')
+  if (!msgEl) return
+  send({ retry: btn._retry, retryEl: msgEl })
+})
 
-async function send() {
+async function send(opts = {}) {
   if (state.streaming) return
-  const content = composer.value.trim()
+  const retry = opts.retry || null
+  const content = retry ? retry.content : composer.value.trim()
   if (!content) return
   if (!state.models.some((m) => m.enabled)) { toast('请先在设置里添加并启用模型'); return }
 
-  composer.value = ''
-  composer.style.height = 'auto'
+  if (!retry) {
+    composer.value = ''
+    composer.style.height = 'auto'
+  }
   state.streaming = true
   $('send-btn').disabled = true
   $('send-btn').classList.add('hidden')
   $('stop-btn').classList.remove('hidden')
 
-  appendMessage('user', content)
-  const contentEl = appendMessage('assistant', '', '', true)
-  const nameEl = contentEl.parentElement.querySelector('.msg-name')
+  let contentEl, nameEl
+  if (opts.retryEl) {
+    // 在同一条失败气泡内重试，避免出现重复的错误/回复气泡
+    contentEl = opts.retryEl.querySelector('.msg-content')
+    nameEl = opts.retryEl.querySelector('.msg-name')
+    contentEl.innerHTML = ''
+    contentEl.classList.add('cursor-blink')
+    nameEl.innerHTML = '助手'
+  } else {
+    appendMessage('user', content)
+    contentEl = appendMessage('assistant', '', '', true)
+    nameEl = contentEl.parentElement.querySelector('.msg-name')
+  }
+  const session = {
+    conversationId: retry ? retry.conversationId : state.currentId,
+    userMessageId: retry ? retry.userMessageId : '',
+  }
+  const retryInfo = () => ({ conversationId: session.conversationId, userMessageId: session.userMessageId, content })
+  const renderRetry = () => {
+    if (!session.userMessageId) return ''
+    return '<div class="msg-actions"><button type="button" class="retry-btn">↻ 重试</button></div>'
+  }
+  const attachRetry = () => {
+    const btn = contentEl.querySelector('.retry-btn')
+    if (btn) btn._retry = retryInfo()
+  }
   let full = ''
   let gotMeta = false
   let gotError = false
@@ -478,7 +512,9 @@ async function send() {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         content,
-        conversation_id: state.currentId,
+        conversation_id: retry ? retry.conversationId : state.currentId,
+        retry: !!retry,
+        retry_user_id: retry ? retry.userMessageId : '',
         model_id: state.currentModel,
         system: localStorage.getItem('dd_system') || '',
       }),
@@ -506,7 +542,11 @@ async function send() {
         if (!dataLine) continue
         let data
         try { data = JSON.parse(dataLine) } catch { continue }
-        if (event === 'plan') {
+        if (event === 'session') {
+          if (data.conversationId) state.currentId = data.conversationId
+          session.conversationId = data.conversationId || session.conversationId
+          session.userMessageId = data.userMessageId || ''
+        } else if (event === 'plan') {
           planInfo = data
           renderWait()
         } else if (event === 'attempt') {
@@ -522,7 +562,10 @@ async function send() {
         } else if (event === 'meta') {
           gotMeta = true
           stopWaitTicker()
-          if (data.conversationId) state.currentId = data.conversationId
+          if (data.conversationId) {
+            state.currentId = data.conversationId
+            session.conversationId = data.conversationId
+          }
           const skipped = skippedModels.length
             ? ` <span class="msg-model-switch">（已自动跳过 ${escapeHtml(skippedModels.join('、'))}）</span>`
             : ''
@@ -559,8 +602,9 @@ async function send() {
           const errMsg = escapeHtml(data.message || '出错了')
           // 已输出部分内容时保留原文、错误追加在末尾；否则只显示错误原因
           contentEl.innerHTML = full
-            ? md(full) + `<div class="msg-error">${errMsg}</div>`
-            : `<span style="color:var(--danger)">${errMsg}</span>`
+            ? md(full) + `<div class="msg-error">${errMsg}</div>` + renderRetry()
+            : `<span style="color:var(--danger)">${errMsg}</span>` + renderRetry()
+          attachRetry()
           toast(data.message || '调用失败')
         }
       }
@@ -584,7 +628,8 @@ async function send() {
         : '<span style="color:var(--text-dim)">（已停止生成）</span>'
       toast('已停止生成')
     } else {
-      contentEl.innerHTML = `<span style="color:var(--danger)">${escapeHtml(e.message)}</span>`
+      contentEl.innerHTML = `<span style="color:var(--danger)">${escapeHtml(e.message)}</span>` + renderRetry()
+      attachRetry()
       toast(e.message)
     }
   } finally {
@@ -646,7 +691,7 @@ function renderModelCards() {
         <span class="mc-badge">优先级 ${m.priority}</span>
         <div class="mc-actions">
           <button class="icon-btn edit" title="编辑"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7M18.5 2.5a2.12 2.12 0 0 1 3 3L12 15l-4 1 1-4z"/></svg></button>
-          <button class="icon-btn del" title="删除"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 6h18M8 6V4h8v2M19 6l-1 14H6L5 6"/></svg></button>
+          <button class="icon-btn del" title="删除"><svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 6h18M8 6V4h8v2M19 6l-1 14H6L5 6"/></svg></button>
         </div>
       </div>
       <div class="model-card-grid">
