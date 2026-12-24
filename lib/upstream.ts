@@ -226,6 +226,7 @@ export function trimMessages(messages: ChatMessage[], maxContext: number): ChatM
 }
 
 export interface StreamHooks {
+  onStart?: () => Record<string, unknown> | null
   onFinish?: (modelName: string, fullText: string) => Promise<void> | void
   onAttempt?: (modelName: string) => Promise<void> | void
   onMeta?: () => string
@@ -241,6 +242,11 @@ export function streamChat(
   const encoder = new TextEncoder()
   return new ReadableStream<Uint8Array>({
     async start(ctrl) {
+      // 会话信息先于任何模型尝试下发，保证即使全部失败前端也知道要重试哪条消息
+      if (hooks.onStart) {
+        const info = hooks.onStart()
+        if (info) ctrl.enqueue(encoder.encode(sseEvent('session', info)))
+      }
       const now = Date.now()
       const cooling = models.filter((m) => m.enabled && m.cooldown_until > now)
       const candidates = models.filter((m) => m.enabled && m.cooldown_until <= now)
@@ -426,7 +432,7 @@ function buildListCandidates(
       // 部分第三方中转只认 Bearer 认证，补一组同样的路径
       { url: `${rootNoVer}/v1beta/models?pageSize=1000`, headers: { Authorization: `Bearer ${key}` }, source: '' },
       { url: `${rootNoVer}/v1/models?pageSize=1000`, headers: { 'x-goog-api-key': key }, source: '' },
-      { url: `${rootNoVer}/v1/models`, headers: { Authorization: `Bearer ${key}` }, source: '' }
+      { url: `${rootNoVer}/v1/models`, headers: { 'x-goog-api-key': key }, source: '' }
     )
     return { candidates }
   }
