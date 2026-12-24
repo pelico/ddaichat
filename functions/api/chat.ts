@@ -4,7 +4,7 @@ import { getModels } from '../../lib/db'
 import { streamChat } from '../../lib/upstream'
 import type { Env, ChatMessage, PublicModel } from '../../lib/types'
 
-// POST /api/chat - 流式聊天（携带上下文 + 自动退避切换模型）
+// POST /api/chat - 流式聊天（携带上下文 + 自动退避切换模型；支持复用原消息重试）
 export const onRequestPost: PagesFunction<Env> = async ({ request, env }) => {
   let body: Record<string, unknown>
   try {
@@ -13,12 +13,12 @@ export const onRequestPost: PagesFunction<Env> = async ({ request, env }) => {
     return json({ error: '请求格式错误' }, 400)
   }
 
+  const retry = body.retry === true
+  const retryUserId = String(body.retry_user_id ?? '').trim()
   let content = String(body.content ?? '').trim()
   const systemPrompt = String(body.system ?? '').trim()
   let conversationId = String(body.conversation_id ?? '').trim()
   const requestedModel = String(body.model_id ?? 'auto').trim()
-
-  if (!content) return json({ error: '消息不能为空' }, 400)
 
   // 先校验模型可用性，避免校验失败时留下空会话或孤儿消息
   const allModels = await getModels(env, true)
@@ -31,24 +31,41 @@ export const onRequestPost: PagesFunction<Env> = async ({ request, env }) => {
     candidates = [picked]
   }
 
-  // 新建会话（首次消息时）
-  if (!conversationId) {
-    conversationId = newId()
-    const now = Date.now()
-    const title = content.replace(/\s+/g, ' ').slice(0, 24)
-    await env.DB.prepare(
-      'INSERT INTO conversations (id, title, created_at, updated_at) VALUES (?, ?, ?, ?)'
-    ).bind(conversationId, title, now, now).run()
-  } else {
+  let sessionInfo: Record<string, unknown> | null = null
+  if (retry) {
+    // 重试：复用已落库的用户消息，不再插入新消息，避免历史和上下文重复
+    if (!conversationId || !retryUserId) return json({ error: '重试参数不完整，请重新发送消息' }, 400)
     const conv = await env.DB.prepare('SELECT id FROM conversations WHERE id = ?').bind(conversationId).first()
     if (!conv) return json({ error: '会话不存在' }, 404)
-  }
+    const original = await env.DB.prepare(
+      "SELECT content FROM messages WHERE id = ? AND conversation_id = ? AND role = 'user'"
+    ).bind(retryUserId, conversationId).first() as { content: string } | null
+    if (!original) return json({ error: '找不到要重试的消息' }, 404)
+    content = String(original.content ?? '').trim()
+    if (!content) return json({ error: '要重试的消息为空' }, 400)
+  } else {
+    if (!content) return json({ error: '消息不能为空' }, 400)
+    // 新建会话（首次消息时）
+    if (!conversationId) {
+      conversationId = newId()
+      const now = Date.now()
+      const title = content.replace(/\s+/g, ' ').slice(0, 24)
+      await env.DB.prepare(
+        'INSERT INTO conversations (id, title, created_at, updated_at) VALUES (?, ?, ?, ?)'
+      ).bind(conversationId, title, now, now).run()
+    } else {
+      const conv = await env.DB.prepare('SELECT id FROM conversations WHERE id = ?').bind(conversationId).first()
+      if (!conv) return json({ error: '会话不存在' }, 404)
+    }
 
-  // 落库用户消息
-  const now = Date.now()
-  await env.DB.prepare(
-    'INSERT INTO messages (id, conversation_id, role, content, model_name, created_at) VALUES (?, ?, ?, ?, ?, ?)'
-  ).bind(newId(), conversationId, 'user', content, '', now).run()
+    // 落库用户消息
+    const userId = newId()
+    const now = Date.now()
+    await env.DB.prepare(
+      'INSERT INTO messages (id, conversation_id, role, content, model_name, created_at) VALUES (?, ?, ?, ?, ?, ?)'
+    ).bind(userId, conversationId, 'user', content, '', now).run()
+    sessionInfo = { conversationId, userMessageId: userId }
+  }
 
   // 组装上下文：先按候选模型中最大的 max_context 取最近消息，
   // 真正发给上游前再由 streamChat 按每个模型自己的 max_context 裁剪
@@ -69,6 +86,7 @@ export const onRequestPost: PagesFunction<Env> = async ({ request, env }) => {
 
   // 流式输出：首个 token 前失败自动切换模型；完成后落库助手消息
   const stream = streamChat(env, messages, candidates, {
+    onStart: () => sessionInfo,
     onMeta: () => conversationId,
     onFinish: async (modelName, fullText) => {
       await env.DB.prepare(
