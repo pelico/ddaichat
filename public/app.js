@@ -1,6 +1,6 @@
 'use strict'
 
-const APP_VERSION = 'v2026-12-24.1 (retry+)'
+const APP_VERSION = 'v2026-12-24.2 (retry+ / scroll)'
 const $ = (id) => document.getElementById(id)
 const state = {
   conversations: [],
@@ -333,7 +333,7 @@ function renderMessages(messages) {
   const box = $('messages')
   box.innerHTML = ''
   for (const m of messages) appendMessage(m.role, m.content, m.model_name, false)
-  scrollBottom()
+  scrollBottom(true)
 }
 
 function appendMessage(role, content, modelName = '', animate = false) {
@@ -353,13 +353,38 @@ function appendMessage(role, content, modelName = '', animate = false) {
   contentEl.innerHTML = md(content)
   if (role === 'assistant' && animate) contentEl.classList.add('cursor-blink')
   box.appendChild(div)
-  scrollBottom()
+  scrollBottom(true)
   return contentEl
 }
 
-function scrollBottom() {
+// 是否停留在底部（允许少量误差；上滑查看历史时返回 false）
+function isNearBottom() {
   const box = $('messages')
-  requestAnimationFrame(() => { box.scrollTop = box.scrollHeight })
+  if (!box) return true
+  return box.scrollHeight - box.scrollTop - box.clientHeight <= 48
+}
+
+// 仅当用户本就在底部时才跟随新内容，避免上滑查看历史时被拽回
+function scrollBottom(force = false) {
+  const box = $('messages')
+  if (!box) return
+  if (!force && !isNearBottom()) return
+  box.scrollTop = box.scrollHeight
+  updateJumpBtn()
+}
+
+// 「回到底部」悬浮按钮：不在底部时显示，点击平滑滚到底
+function updateJumpBtn() {
+  const box = $('messages')
+  const btn = $('jump-bottom')
+  if (!box || !btn) return
+  btn.classList.toggle('show', !isNearBottom())
+}
+
+function jumpToBottom() {
+  const box = $('messages')
+  if (!box) return
+  box.scrollTo({ top: box.scrollHeight, behavior: 'smooth' })
 }
 
 /* ---------- 发送 ---------- */
@@ -386,6 +411,9 @@ on('messages', 'click', (e) => {
   if (!msgEl) return
   send({ retry: btn._retry, retryEl: msgEl })
 })
+// 滚动监听：用户离开底部时浮出「回到底部」按钮，回到顶部（底部）自动隐藏
+on('messages', 'scroll', updateJumpBtn)
+on('jump-bottom', 'click', jumpToBottom)
 
 async function send(opts = {}) {
   if (state.streaming) return
