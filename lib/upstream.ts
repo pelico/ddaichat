@@ -78,19 +78,35 @@ function buildRequest(model: PublicModel, messages: ChatMessage[], stream: boole
   }
 }
 
-function parseUpstreamChunk(protocol: PublicModel['protocol'], data: string): string {
-  if (data === '[DONE]') return ''
+interface StreamPayload {
+  delta: string
+  // OpenAI: 收到 [DONE]
+  done: boolean
+  // OpenAI: finish_reason 非空；Gemini: finishReason 非空
+  finished: boolean
+}
+
+function parseStreamPayload(protocol: PublicModel['protocol'], data: string): StreamPayload {
+  if (data === '[DONE]') return { delta: '', done: true, finished: true }
   try {
     const json = JSON.parse(data)
     if (protocol === 'gemini') {
-      const parts = json?.candidates?.[0]?.content?.parts
-      if (!Array.isArray(parts)) return ''
-      return parts.map((p: { text?: string }) => p?.text || '').join('')
+      const cand = json?.candidates?.[0]
+      const parts = cand?.content?.parts
+      const delta = Array.isArray(parts) ? parts.map((p: { text?: string }) => p?.text || '').join('') : ''
+      return { delta, done: false, finished: !!cand?.finishReason }
     }
-    return json?.choices?.[0]?.delta?.content ?? ''
+    const choice = json?.choices?.[0]
+    const delta = choice?.delta?.content ?? ''
+    return { delta, done: false, finished: !!choice?.finish_reason }
   } catch {
-    return ''
+    return { delta: '', done: false, finished: false }
   }
+}
+
+// 流正常结束应满足：OpenAI 收到 [DONE] 或 finish_reason；Gemini 收到 finishReason
+export function isStreamComplete(protocol: PublicModel['protocol'], doneSeen: boolean, finishSeen: boolean): boolean {
+  return protocol === 'gemini' ? finishSeen : doneSeen || finishSeen
 }
 
 function parseUpstreamFull(protocol: PublicModel['protocol'], text: string): string {
@@ -112,27 +128,39 @@ interface AttemptResult {
   text: string
   partial: boolean
   reason: string
+  cancelled?: boolean
 }
 
+type TimeoutKind = '' | 'first' | 'idle' | 'total'
+
 async function attempt(
-  env: Env,
   model: PublicModel,
   messages: ChatMessage[],
-  ctrl: ReadableStreamDefaultController<Uint8Array>,
-  emitMeta: () => void
+  emit: (event: string, data: unknown) => void,
+  emitMeta: () => void,
+  externalSignal?: AbortSignal
 ): Promise<AttemptResult> {
   const useStream = !!model.supports_stream
   const prepared = buildRequest(model, messages, useStream)
   const controller = new AbortController()
+  // 用对象属性保存状态，避免 TS 把闭包赋值的变量收窄成 ''
+  const state: { kind: TimeoutKind; cancelled: boolean } = { kind: '', cancelled: false }
   // 分阶段超时：先等首段响应，收到数据后切换为流式空闲超时，每个数据块都会重置
   let timer: ReturnType<typeof setTimeout> | null = null
-  let timeoutKind: '' | 'first' | 'idle' | 'total' = ''
-  const arm = (ms: number, kind: 'first' | 'idle' | 'total') => {
+  const arm = (ms: number, kind: TimeoutKind) => {
     if (timer) clearTimeout(timer)
     timer = setTimeout(() => {
-      timeoutKind = kind
+      state.kind = kind
       controller.abort()
     }, ms)
+  }
+  const onExternalAbort = () => {
+    state.cancelled = true
+    controller.abort()
+  }
+  if (externalSignal) {
+    if (externalSignal.aborted) return { ok: false, text: '', partial: false, reason: '已停止生成', cancelled: true }
+    externalSignal.addEventListener('abort', onExternalAbort, { once: true })
   }
   arm(useStream ? FIRST_TOKEN_TIMEOUT_MS : NON_STREAM_TIMEOUT_MS, useStream ? 'first' : 'total')
 
@@ -156,7 +184,7 @@ async function attempt(
       const content = parseUpstreamFull(prepared.protocol, raw)
       if (!content) return { ok: false, text, partial: false, reason: '空响应' }
       emitMeta()
-      ctrl.enqueue(new TextEncoder().encode(sseEvent('delta', { text: content })))
+      emit('delta', { text: content })
       return { ok: true, text: content, partial: false, reason: '' }
     }
 
@@ -164,6 +192,24 @@ async function attempt(
     if (!reader) return { ok: false, text, partial: false, reason: '上游未返回流' }
     const decoder = new TextDecoder()
     let buffer = ''
+    let doneSeen = false
+    let finishSeen = false
+    const handleLine = (line: string) => {
+      const trimmed = line.trim()
+      if (!trimmed.startsWith('data:')) return
+      const data = trimmed.slice(5).trim()
+      if (!data) return
+      const payload = parseStreamPayload(prepared.protocol, data)
+      if (payload.done) doneSeen = true
+      if (payload.finished) finishSeen = true
+      if (!payload.delta) return
+      if (!emitted) {
+        emitted = true
+        emitMeta()
+      }
+      text += payload.delta
+      emit('delta', { text: payload.delta })
+    }
     while (true) {
       const { done, value } = await reader.read()
       if (done) break
@@ -172,32 +218,30 @@ async function attempt(
       buffer += decoder.decode(value, { stream: true })
       let idx: number
       while ((idx = buffer.indexOf('\n')) >= 0) {
-        const line = buffer.slice(0, idx).trim()
+        const line = buffer.slice(0, idx)
         buffer = buffer.slice(idx + 1)
-        if (!line.startsWith('data:')) continue
-        const data = line.slice(5).trim()
-        if (!data) continue
-        const delta = parseUpstreamChunk(prepared.protocol, data)
-        if (!delta) continue
-        if (!emitted) {
-          emitted = true
-          emitMeta()
-        }
-        text += delta
-        ctrl.enqueue(new TextEncoder().encode(sseEvent('delta', { text: delta })))
+        handleLine(line)
       }
     }
+    buffer += decoder.decode()
+    if (buffer.trim()) handleLine(buffer)
+    if (state.cancelled) return { ok: false, text, partial: emitted, reason: '已停止生成', cancelled: true }
     if (!text) return { ok: false, text, partial: false, reason: '空响应' }
+    if (!isStreamComplete(prepared.protocol, doneSeen, finishSeen)) {
+      return { ok: false, text, partial: emitted, reason: '上游流提前结束（未收到完成标记），内容可能不完整' }
+    }
     return { ok: true, text, partial: false, reason: '' }
   } catch (e) {
+    if (state.cancelled) return { ok: false, text, partial: emitted, reason: '已停止生成', cancelled: true }
     let reason: string
-    if (timeoutKind === 'first') reason = `首段响应超时（${FIRST_TOKEN_TIMEOUT_MS / 1000} 秒内未收到内容）`
-    else if (timeoutKind === 'idle') reason = `流式输出超时（${STREAM_IDLE_TIMEOUT_MS / 1000} 秒无新数据）`
-    else if (timeoutKind === 'total') reason = `响应超时（${NON_STREAM_TIMEOUT_MS / 1000} 秒）`
+    if (state.kind === 'first') reason = `首段响应超时（${FIRST_TOKEN_TIMEOUT_MS / 1000} 秒内未收到内容）`
+    else if (state.kind === 'idle') reason = `流式输出超时（${STREAM_IDLE_TIMEOUT_MS / 1000} 秒无新数据）`
+    else if (state.kind === 'total') reason = `响应超时（${NON_STREAM_TIMEOUT_MS / 1000} 秒）`
     else reason = e instanceof Error ? e.message : String(e)
     return { ok: false, text, partial: emitted, reason }
   } finally {
     if (timer) clearTimeout(timer)
+    if (externalSignal) externalSignal.removeEventListener('abort', onExternalAbort)
   }
 }
 
@@ -232,20 +276,41 @@ export interface StreamHooks {
   onMeta?: () => string
 }
 
-// 返回 SSE ReadableStream；按模型列表顺序尝试，失败自动切换并退避冷却
+// 返回 SSE ReadableStream；按模型列表顺序尝试，失败自动切换并退避冷却。
+// 传入外部 signal（通常是 request.signal）：客户端断开或 Steam cancel 时中止上游请求，且不再写库。
 export function streamChat(
   env: Env,
   messages: ChatMessage[],
   models: PublicModel[],
-  hooks: StreamHooks = {}
+  hooks: StreamHooks = {},
+  externalSignal?: AbortSignal
 ): ReadableStream<Uint8Array> {
   const encoder = new TextEncoder()
+  const stop = new AbortController()
+  const onExternalAbort = () => stop.abort()
+  if (externalSignal) {
+    if (externalSignal.aborted) stop.abort()
+    else externalSignal.addEventListener('abort', onExternalAbort, { once: true })
+  }
+  const cleanup = () => {
+    if (externalSignal) externalSignal.removeEventListener('abort', onExternalAbort)
+  }
   return new ReadableStream<Uint8Array>({
     async start(ctrl) {
+      const send = (event: string, data: unknown) => {
+        try {
+          ctrl.enqueue(encoder.encode(sseEvent(event, data)))
+        } catch {
+          // 客户端已断开 / 流已关闭：忽略后续写入
+        }
+      }
+      const close = () => {
+        try { ctrl.close() } catch { /* 已关闭 */ }
+      }
       // 会话信息先于任何模型尝试下发，保证即使全部失败前端也知道要重试哪条消息
       if (hooks.onStart) {
         const info = hooks.onStart()
-        if (info) ctrl.enqueue(encoder.encode(sseEvent('session', info)))
+        if (info) send('session', info)
       }
       const now = Date.now()
       const cooling = models.filter((m) => m.enabled && m.cooldown_until > now)
@@ -264,15 +329,16 @@ export function streamChat(
         } else if (models.length) {
           message = '所有模型均已禁用，请到模型设置中启用'
         }
-        ctrl.enqueue(encoder.encode(sseEvent('error', { message })))
-        ctrl.close()
+        send('error', { message })
+        close()
+        cleanup()
         return
       }
 
       let metaSent = false
       const failures: string[] = []
       // 告知前端本次尝试队列及被跳过的模型（冷却中/已禁用），便于展示退避进度与等待预期
-      ctrl.enqueue(encoder.encode(sseEvent('plan', {
+      send('plan', {
         candidates: candidates.map((m) => ({ id: m.id, name: m.name })),
         skipped: [
           ...cooling.map((m) => ({ name: m.name, reason: 'cooling', remainingMs: Math.max(1, m.cooldown_until - now) })),
@@ -280,30 +346,38 @@ export function streamChat(
         ],
         firstTimeoutMs: FIRST_TOKEN_TIMEOUT_MS,
         startedAt: Date.now(),
-      })))
+      })
       for (let i = 0; i < candidates.length; i++) {
+        if (stop.signal.aborted) break
         const model = candidates[i]
-        ctrl.enqueue(encoder.encode(sseEvent('attempt', {
+        send('attempt', {
           model: model.name,
           modelId: model.id,
           index: i + 1,
           total: candidates.length,
           startedAt: Date.now(),
-        })))
+        })
         if (hooks.onAttempt) await hooks.onAttempt(model.name)
         // 每个模型按自己的 max_context 裁剪上下文
         const modelMessages = trimMessages(messages, model.max_context)
-        const result = await attempt(env, model, modelMessages, ctrl, () => {
+        const result = await attempt(model, modelMessages, send, () => {
           if (!metaSent) {
             metaSent = true
             const conversationId = hooks.onMeta ? hooks.onMeta() : ''
-            ctrl.enqueue(encoder.encode(sseEvent('meta', {
+            send('meta', {
               model: model.name,
               modelId: model.id,
               conversationId,
-            })))
+            })
           }
-        })
+        }, stop.signal)
+
+        // 客户端已停止：不再落库、不再发事件
+        if (result.cancelled || stop.signal.aborted) {
+          close()
+          cleanup()
+          return
+        }
 
         if (result.ok) {
           // DB 状态写入失败不应中断已生成的回复
@@ -311,33 +385,42 @@ export function streamChat(
           try {
             if (hooks.onFinish) await hooks.onFinish(model.name, result.text)
           } catch (e) { console.error('onFinish failed', e) }
-          ctrl.enqueue(encoder.encode(sseEvent('done', { model: model.name })))
-          ctrl.close()
+          send('done', { model: model.name })
+          close()
+          cleanup()
           return
         }
 
         try { await markFailure(env, model, result.reason) } catch (e) { console.error('markFailure failed', e) }
         failures.push(`${model.name}：${result.reason.slice(0, 120)}`)
         if (result.partial) {
-          ctrl.enqueue(encoder.encode(sseEvent('error', { message: `模型「${model.name}」输出中断：${result.reason}` })))
-          ctrl.close()
+          send('error', { message: `模型「${model.name}」输出中断：${result.reason}` })
+          close()
+          cleanup()
           return
         }
         // 尚未输出任何内容：把失败原因和切换目标发给前端，避免长时间无反馈
         const next = candidates[i + 1]
-        ctrl.enqueue(encoder.encode(sseEvent('retry', {
+        send('retry', {
           failed: model.name,
           failedId: model.id,
           reason: result.reason.slice(0, 160),
           next: next ? next.name : '',
           nextId: next ? next.id : '',
           remaining: candidates.length - i - 1,
-        })))
+        })
         // 然后切换到下一个模型
       }
 
-      ctrl.enqueue(encoder.encode(sseEvent('error', { message: `所有候选模型均调用失败：${failures.slice(0, 4).join('；')}`.slice(0, 600) })))
-      ctrl.close()
+      if (!stop.signal.aborted) {
+        send('error', { message: `所有候选模型均调用失败：${failures.slice(0, 4).join('；')}`.slice(0, 600) })
+      }
+      close()
+      cleanup()
+    },
+    cancel() {
+      // 消费端取消响应流（客户端断开）：中止当前上游请求，onFinish 不会执行
+      stop.abort()
     },
   })
 }
@@ -601,7 +684,7 @@ export async function fetchModelList(
 }
 
 // 供设置页测试模型连通性（非流式）
-export async function testModel(env: Env, model: PublicModel): Promise<{ ok: boolean; message: string }> {
+export async function testModel(model: PublicModel): Promise<{ ok: boolean; message: string }> {
   const prepared = buildRequest(model, [
     { role: 'user', content: '只回复两个字：正常' },
   ], false)

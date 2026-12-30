@@ -5,9 +5,14 @@ import type { Env } from '../../../lib/types'
 
 type Ctx = PagesFunction<Env, string, { id: string }>
 
+// 比较接口地址时忽略末尾斜杠与首尾空白
+function normalizeBaseUrl(url: string): string {
+  return String(url || '').trim().replace(/\/+$/, '')
+}
+
 // PUT /api/models/:id - 更新模型
 export const onRequestPut: Ctx = async ({ request, env, params }) => {
-  const id = params.id
+  const id = String(params.id)
   const existing = await getModel(env, id)
   if (!existing) return json({ error: '模型不存在' }, 404)
   let body: Record<string, unknown>
@@ -24,8 +29,14 @@ export const onRequestPut: Ctx = async ({ request, env, params }) => {
     return json({ error: '名称、接口地址和模型 ID 必填' }, 400)
   }
   const protocol = body.protocol === 'gemini' ? 'gemini' : (body.protocol === 'openai' ? 'openai' : existing.protocol)
-  // api_key 留空表示不修改
+
+  // api_key 留空表示不修改；但接口地址变化时必须重新输入 Key，
+  // 避免已保存的 Key 被改址后发送到任意服务器
   const newKey = String(body.api_key ?? '').trim()
+  const baseChanged = normalizeBaseUrl(base_url) !== normalizeBaseUrl(existing.base_url)
+  if (baseChanged && !newKey) {
+    return json({ error: '修改了接口地址，请重新输入 API Key' }, 400)
+  }
   const enc = newKey ? await encryptSecret(newKey, env.APP_SECRET) : null
 
   const num = (v: unknown, fallback: number) => {
@@ -39,11 +50,11 @@ export const onRequestPut: Ctx = async ({ request, env, params }) => {
 
   // 改了配置（地址/模型/协议/Key，或从禁用改回启用）就清掉旧的失败计数与冷却，立即恢复可用
   const configChanged = enc !== null
-    || base_url !== existing.base_url
+    || baseChanged
     || model_id !== existing.model_id
     || protocol !== existing.protocol
     || (!existing.enabled && enabled === 1)
-  const resetHealth = configChanged ? ', fail_count=0, cooldown_until=0, last_error=\'\'' : ''
+  const resetHealth = configChanged ? ", fail_count=0, cooldown_until=0, last_error=''" : ''
 
   if (enc !== null) {
     await env.DB.prepare(
@@ -59,6 +70,6 @@ export const onRequestPut: Ctx = async ({ request, env, params }) => {
 
 // DELETE /api/models/:id - 删除模型
 export const onRequestDelete: Ctx = async ({ env, params }) => {
-  await env.DB.prepare('DELETE FROM models WHERE id = ?').bind(params.id).run()
+  await env.DB.prepare('DELETE FROM models WHERE id = ?').bind(String(params.id)).run()
   return json({ ok: true })
 }

@@ -14,7 +14,7 @@ export const onRequestGet: PagesFunction<Env> = async ({ env }) => {
 export const onRequestPost: PagesFunction<Env> = async ({ request, env }) => {
   let title = '新对话'
   try {
-    const body = await request.json()
+    const body = (await request.json()) as Record<string, unknown> | null
     if (body?.title) title = String(body.title).trim().slice(0, 80) || '新对话'
   } catch {
     // 允许空 body

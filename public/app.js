@@ -1,6 +1,6 @@
 'use strict'
 
-const APP_VERSION = 'v2026-12-24.2 (retry+ / scroll)'
+const APP_VERSION = 'v2026-12-31.1 (security+)'
 const $ = (id) => document.getElementById(id)
 const state = {
   conversations: [],
@@ -12,7 +12,7 @@ const state = {
   serverSkew: 0, // 服务器时间 - 本机时间，用于准确显示冷却倒计时
 }
 let editingId = null
-let testCreatedId = null // 添加模式下「测试连接」临时创建的模型，保存时复用/清理
+let editingBase = '' // 编辑对象的已保存 base_url，用于判断是否改了接口地址
 
 // 安全绑定：单个元素缺失只警告，不中断后续绑定（避免缓存不一致时整页按钮失灵）
 function on(target, evt, fn) {
@@ -67,11 +67,35 @@ function escapeHtml(s) {
   return div.innerHTML
 }
 
+let mdHooksInstalled = false
+function installMdHooks() {
+  if (mdHooksInstalled || typeof DOMPurify === 'undefined') return
+  mdHooksInstalled = true
+  DOMPurify.addHook('afterSanitizeAttributes', (node) => {
+    // 禁止模型输出里的外链图片自动加载（防提示注入借图片 URL 外传对话），改为可点击链接
+    if (node.tagName === 'IMG') {
+      const src = node.getAttribute('src') || ''
+      if (!/^data:image\//i.test(src)) {
+        const a = document.createElement('a')
+        a.setAttribute('href', src || '#')
+        a.setAttribute('target', '_blank')
+        a.setAttribute('rel', 'noopener noreferrer nofollow')
+        a.textContent = `[图片] ${node.getAttribute('alt') || src.slice(0, 100)}`
+        node.replaceWith(a)
+      }
+    }
+    if (node.tagName === 'A' && node.getAttribute('target') === '_blank') {
+      node.setAttribute('rel', 'noopener noreferrer nofollow')
+    }
+  })
+}
+
 function md(text) {
   // 任一库加载失败都退回纯文本，避免未净化 HTML 直接插入
   if (typeof marked === 'undefined' || typeof DOMPurify === 'undefined') {
     return escapeHtml(text || '').replace(/\n/g, '<br>')
   }
+  installMdHooks()
   return DOMPurify.sanitize(marked.parse(text || '', { breaks: true, gfm: true }))
 }
 
@@ -425,6 +449,8 @@ async function send(opts = {}) {
   if (!retry) {
     composer.value = ''
     composer.style.height = 'auto'
+    // 后端只允许重试最后一条提问：发新消息前清掉旧气泡上的重试按钮
+    document.querySelectorAll('#messages .retry-btn').forEach((b) => b.remove())
   }
   state.streaming = true
   $('send-btn').disabled = true
@@ -460,6 +486,7 @@ async function send(opts = {}) {
   let full = ''
   let gotMeta = false
   let gotError = false
+  let metaModel = ''
   const skippedModels = []
 
   // 流式输出节流：合并高频 delta，最多每 80ms 重渲染一次 Markdown
@@ -589,6 +616,7 @@ async function send(opts = {}) {
           renderWait()
         } else if (event === 'meta') {
           gotMeta = true
+          metaModel = data.model || ''
           stopWaitTicker()
           if (data.conversationId) {
             state.currentId = data.conversationId
@@ -621,6 +649,7 @@ async function send(opts = {}) {
           contentEl.classList.add('cursor-blink')
           scheduleRender()
         } else if (event === 'done') {
+          if (!metaModel) metaModel = data.model || ''
           if (!gotMeta) nameEl.innerHTML = `助手 <span class="msg-model">· ${escapeHtml(data.model)}</span>`
         } else if (event === 'error') {
           gotError = true
@@ -655,8 +684,29 @@ async function send(opts = {}) {
         ? md(full) + '<div class="msg-stopped">已停止生成</div>'
         : '<span style="color:var(--text-dim)">（已停止生成）</span>'
       toast('已停止生成')
+      // 把已输出的部分内容落库，刷新后不丢失
+      if (full && session.conversationId && session.userMessageId) {
+        try {
+          const saved = await api('/api/messages/partial', {
+            method: 'POST',
+            body: JSON.stringify({
+              conversation_id: session.conversationId,
+              user_message_id: session.userMessageId,
+              content: full,
+              model_name: metaModel,
+            }),
+          })
+          if (saved.ok && metaModel) {
+            const nm = contentEl.parentElement && contentEl.parentElement.querySelector('.msg-name')
+            if (nm) nm.innerHTML = `助手 <span class="msg-model">· ${escapeHtml(metaModel)}</span>`
+          }
+        } catch { /* 部分内容保存失败不影响界面 */ }
+      }
     } else {
-      contentEl.innerHTML = `<span style="color:var(--danger)">${escapeHtml(e.message)}</span>` + renderRetry()
+      // 网络中断/请求失败：保留已显示的部分内容，错误信息追加在末尾
+      contentEl.innerHTML = full
+        ? md(full) + `<div class="msg-error">${escapeHtml(e.message)}</div>` + renderRetry()
+        : `<span style="color:var(--danger)">${escapeHtml(e.message)}</span>` + renderRetry()
       attachRetry()
       toast(e.message)
     }
@@ -751,9 +801,14 @@ on('add-model-btn', 'click', () => openModal(null))
 on('modal-close', 'click', closeModal)
 // 点击弹窗外遮罩不关闭，避免误触丢失正在填写的内容（只通过右上角 × 关闭）
 
+function normalizeBaseUrl(url) { return String(url || '').trim().replace(/\/+$/, '') }
+function baseChanged() {
+  return !!editingId && normalizeBaseUrl($('f-base').value) !== normalizeBaseUrl(editingBase)
+}
+
 function openModal(model) {
   editingId = model ? model.id : null
-  testCreatedId = null
+  editingBase = model ? model.base_url || '' : ''
   $('modal-title').textContent = model ? '编辑模型' : '添加模型'
   $('f-name').value = model?.name || ''
   $('f-protocol').value = model?.protocol || 'openai'
@@ -770,7 +825,7 @@ function openModal(model) {
     ? '从列表选择（编辑模式：单选替换模型 ID）'
     : '从列表选择（可多选，保存后批量添加）'
   $('modellist-actions').classList.toggle('hidden', !!model)
-  $('fetch-hint').textContent = model ? '编辑时可直接拉取，Key 留空则用已保存的' : '填好接口地址和 Key 后点击拉取'
+  $('fetch-hint').textContent = model ? '编辑时可直接拉取，Key 留空用已保存的（改地址需重填 Key）' : '填好接口地址和 Key 后点击拉取'
   $('fetch-hint').className = 'fetch-hint'
   $('f-priority').value = model?.priority ?? 100
   $('f-context').value = model?.max_context ?? 20
@@ -801,6 +856,11 @@ async function handleFetchModelsClick() {
   const key = $('f-key').value.trim()
   if (!base) {
     hint.textContent = '请先填写接口地址'
+    hint.className = 'fetch-hint err'
+    return
+  }
+  if (!key && editingId && baseChanged()) {
+    hint.textContent = '修改了接口地址，请重新输入 API Key'
     hint.className = 'fetch-hint err'
     return
   }
@@ -948,11 +1008,6 @@ on('modal-save', 'click', async () => {
     }
     const res = await api('/api/models/batch', { method: 'POST', body: JSON.stringify(batchBody) })
     if (res.ok) {
-      // 清掉添加模式下「测试连接」临时创建的那条，避免重复
-      if (testCreatedId) {
-        try { await api(`/api/models/${testCreatedId}`, { method: 'DELETE' }) } catch { /* 清理失败不影响主流程 */ }
-        testCreatedId = null
-      }
       toast(`已添加 ${res.data.count} 个模型`)
       closeModal()
       await loadModels()
@@ -975,12 +1030,10 @@ on('modal-save', 'click', async () => {
     $('modal-msg').className = 'modal-msg err'
     return
   }
-  const targetId = editingId || testCreatedId
-  const res = targetId
-    ? await api(`/api/models/${targetId}`, { method: 'PUT', body: JSON.stringify(data) })
+  const res = editingId
+    ? await api(`/api/models/${editingId}`, { method: 'PUT', body: JSON.stringify(data) })
     : await api('/api/models', { method: 'POST', body: JSON.stringify(data) })
   if (res.ok) {
-    testCreatedId = null
     toast('保存成功')
     closeModal()
     await loadModels()
@@ -999,29 +1052,34 @@ on('modal-test', 'click', async () => {
     msg.className = 'modal-msg err'
     return
   }
-  // 编辑模式：填了 Key 就先保存再测试，留空则直接用已保存的
-  if (editingId) {
-    if (data.api_key) {
-      const r = await api(`/api/models/${editingId}`, { method: 'PUT', body: JSON.stringify(data) })
-      if (!r.ok) { msg.textContent = r.data.error || '保存失败'; msg.className = 'modal-msg err'; return }
-    }
-  } else {
-    // 添加模式：首次测试先创建临时记录（记在 testCreatedId，不改变多选语义），之后再测则更新这条
-    if (!testCreatedId && !data.api_key) { msg.textContent = '请填写 API Key'; msg.className = 'modal-msg err'; return }
-    const r = testCreatedId
-      ? await api(`/api/models/${testCreatedId}`, { method: 'PUT', body: JSON.stringify(data) })
-      : await api('/api/models', { method: 'POST', body: JSON.stringify(data) })
-    if (!r.ok) { msg.textContent = r.data.error || '保存失败'; msg.className = 'modal-msg err'; return }
-    if (!testCreatedId) testCreatedId = r.data.id
+  // 不落库：填了 Key 用表单配置直接测试；编辑模式且地址未改、Key 留空时用已保存的配置测试
+  const useSavedKey = !!editingId && !data.api_key && !baseChanged()
+  if (!useSavedKey && !data.api_key) {
+    msg.textContent = editingId ? '修改了接口地址，请重新输入 API Key' : '请填写 API Key'
+    msg.className = 'modal-msg err'
+    return
   }
-  const testId = editingId || testCreatedId
-  if (!testId) { msg.textContent = '请先保存模型'; msg.className = 'modal-msg err'; return }
   msg.textContent = '测试中…'
   msg.className = 'modal-msg'
-  const res = await api(`/api/models/${testId}/test`, { method: 'POST' })
-  msg.textContent = res.data.ok ? `✓ ${res.data.message}` : `✗ ${res.data.message}`
-  msg.className = 'modal-msg ' + (res.data.ok ? 'ok' : 'err')
-  await loadModels()
+  const res = useSavedKey
+    ? await api(`/api/models/${editingId}/test`, { method: 'POST' })
+    : await api('/api/models/test', {
+        method: 'POST',
+        body: JSON.stringify({
+          name: data.name,
+          protocol: data.protocol,
+          base_url: data.base_url,
+          model_id: data.model_id,
+          api_key: data.api_key,
+          supports_stream: data.supports_stream,
+          max_context: data.max_context,
+        }),
+      })
+  const ok = res.ok && !!res.data.ok
+  msg.textContent = ok
+    ? `✓ ${res.data.message}`
+    : `✗ ${res.data.message || res.data.error || '测试失败'}`
+  msg.className = 'modal-msg ' + (ok ? 'ok' : 'err')
 })
 
 function bindEvents() { /* 事件在绑定时已注册，此函数保留扩展位 */ }

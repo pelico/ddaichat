@@ -1,4 +1,4 @@
-import type { Env, ModelRow } from './types'
+import type { Env, ModelRow, PublicModel } from './types'
 import { decryptSecret } from './crypto'
 
 // 首次登录时幂等建表，无需手动跑迁移
@@ -29,8 +29,6 @@ export async function ensureSchema(env: Env): Promise<void> {
     await env.DB.prepare(sql).run()
   }
 }
-
-export type PublicModel = Omit<ModelRow, 'api_key_enc'> & { api_key: string }
 
 // 读取模型并解密 key
 export async function getModels(env: Env, onlyEnabled = false): Promise<PublicModel[]> {

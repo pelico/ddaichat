@@ -8,7 +8,7 @@ import type { Env, ChatMessage, PublicModel } from '../../lib/types'
 export const onRequestPost: PagesFunction<Env> = async ({ request, env }) => {
   let body: Record<string, unknown>
   try {
-    body = await request.json()
+    body = (await request.json()) as Record<string, unknown>
   } catch {
     return json({ error: '请求格式错误' }, 400)
   }
@@ -37,9 +37,16 @@ export const onRequestPost: PagesFunction<Env> = async ({ request, env }) => {
     if (!conversationId || !retryUserId) return json({ error: '重试参数不完整，请重新发送消息' }, 400)
     const conv = await env.DB.prepare('SELECT id FROM conversations WHERE id = ?').bind(conversationId).first()
     if (!conv) return json({ error: '会话不存在' }, 404)
-    const original = await env.DB.prepare(
+    // 只允许重试「最后一条提问」：否则历史会以其他消息结尾，回答会对应错问题
+    const last = (await env.DB.prepare(
+      'SELECT id, role FROM messages WHERE conversation_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1'
+    ).bind(conversationId).first()) as { id: string; role: string } | null
+    if (!last || last.role !== 'user' || last.id !== retryUserId) {
+      return json({ error: '只能重试最后一条提问' }, 400)
+    }
+    const original = (await env.DB.prepare(
       "SELECT content FROM messages WHERE id = ? AND conversation_id = ? AND role = 'user'"
-    ).bind(retryUserId, conversationId).first() as { content: string } | null
+    ).bind(retryUserId, conversationId).first()) as { content: string } | null
     if (!original) return json({ error: '找不到要重试的消息' }, 404)
     content = String(original.content ?? '').trim()
     if (!content) return json({ error: '要重试的消息为空' }, 400)
@@ -84,7 +91,8 @@ export const onRequestPost: PagesFunction<Env> = async ({ request, env }) => {
     messages.push({ role: m.role as 'user' | 'assistant', content: m.content })
   }
 
-  // 流式输出：首个 token 前失败自动切换模型；完成后落库助手消息
+  // 流式输出：首个 token 前失败自动切换模型；完成后落库助手消息。
+  // 透传 request.signal：客户端点「停止生成」断开后中止上游请求且不写库（部分内容由前端调 /api/messages/partial 保存）
   const stream = streamChat(env, messages, candidates, {
     onStart: () => sessionInfo,
     onMeta: () => conversationId,
@@ -94,7 +102,7 @@ export const onRequestPost: PagesFunction<Env> = async ({ request, env }) => {
       ).bind(newId(), conversationId, 'assistant', fullText, modelName, Date.now()).run()
       await env.DB.prepare('UPDATE conversations SET updated_at = ? WHERE id = ?').bind(Date.now(), conversationId).run()
     },
-  })
+  }, request.signal)
 
   return new Response(stream, {
     headers: {

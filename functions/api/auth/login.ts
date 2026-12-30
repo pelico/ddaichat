@@ -3,8 +3,8 @@ import {
   createSessionCookie,
   json,
   getClientIp,
-  getLoginBlock,
-  recordLoginFailure,
+  reserveLoginAttempt,
+  markLoginBlocked,
   clearLoginFailures,
   LOGIN_MAX_FAILURES,
   LOGIN_BLOCK_MS,
@@ -12,10 +12,19 @@ import {
 import { ensureInit } from '../../../lib/init'
 import type { Env } from '../../../lib/types'
 
+function blockedResponse(retryAfterMs: number, message?: string): Response {
+  const ms = Math.max(1, retryAfterMs)
+  return json(
+    { error: message || `尝试次数过多，请 ${Math.ceil(ms / 60000)} 分钟后再试` },
+    429,
+    { 'Retry-After': String(Math.ceil(ms / 1000)) }
+  )
+}
+
 export const onRequestPost: PagesFunction<Env> = async ({ request, env }) => {
   let password = ''
   try {
-    const body = await request.json()
+    const body = (await request.json()) as Record<string, unknown> | null
     password = String(body?.password ?? '')
   } catch {
     return json({ error: '请求格式错误' }, 400)
@@ -30,26 +39,39 @@ export const onRequestPost: PagesFunction<Env> = async ({ request, env }) => {
   await ensureInit(env)
   const ip = getClientIp(request)
 
-  // 防爆破：同一 IP 在 15 分钟内连续失败过多时临时封禁
-  const blockedMs = await getLoginBlock(env, ip)
-  if (blockedMs > 0) {
-    const retryAfter = Math.ceil(blockedMs / 1000)
-    return json(
-      { error: `尝试次数过多，请 ${Math.ceil(blockedMs / 60000)} 分钟后再试` },
-      429,
-      { 'Retry-After': String(retryAfter) }
-    )
+  // 防爆破：校验密码前先原子占用一次尝试次数，并发请求也无法绕过
+  let attempt
+  try {
+    attempt = await reserveLoginAttempt(env, ip)
+  } catch (e) {
+    // 限流失效时拒绝登录（fail-closed），避免数据库异常时被无限爆破
+    console.error('reserveLoginAttempt failed', e)
+    return json({ error: '登录服务暂时不可用，请稍后重试' }, 503)
+  }
+
+  const now = Date.now()
+  if (attempt.blockedUntil > now) {
+    return blockedResponse(attempt.blockedUntil - now)
+  }
+  if (attempt.count > LOGIN_MAX_FAILURES) {
+    // 并发请求可能已越过上限：立即封禁并拒绝，不再校验密码
+    try {
+      await markLoginBlocked(env, ip)
+    } catch (e) {
+      console.error('markLoginBlocked failed', e)
+    }
+    return blockedResponse(LOGIN_BLOCK_MS, `尝试次数过多，已临时限制登录，请 ${Math.ceil(LOGIN_BLOCK_MS / 60000)} 分钟后再试`)
   }
 
   const ok = await checkPassword(password, env.APP_PASSWORD)
   if (!ok) {
-    const r = await recordLoginFailure(env, ip)
-    if (r.blocked) {
-      return json(
-        { error: `密码错误次数过多，已临时限制登录，请 ${Math.ceil(LOGIN_BLOCK_MS / 60000)} 分钟后再试` },
-        429,
-        { 'Retry-After': String(Math.ceil(r.retryAfterMs / 1000)) }
-      )
+    if (attempt.count >= LOGIN_MAX_FAILURES) {
+      try {
+        await markLoginBlocked(env, ip)
+      } catch (e) {
+        console.error('markLoginBlocked failed', e)
+      }
+      return blockedResponse(LOGIN_BLOCK_MS, `密码错误次数过多，已临时限制登录，请 ${Math.ceil(LOGIN_BLOCK_MS / 60000)} 分钟后再试`)
     }
     // 不暴露剩余尝试次数，避免辅助爆破
     return json({ error: `密码错误（连续失败 ${LOGIN_MAX_FAILURES} 次将临时限制登录）` }, 401)

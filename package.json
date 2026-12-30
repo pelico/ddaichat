@@ -6,9 +6,15 @@
   "scripts": {
     "dev": "wrangler pages dev public --compatibility-date=2026-12-20",
     "deploy": "wrangler pages deploy public",
-    "db:init": "wrangler d1 execute ddaichat-db --file=./schema.sql --remote"
+    "db:init": "wrangler d1 execute ddaichat-db --file=./schema.sql --remote",
+    "typecheck": "tsc --noEmit",
+    "test": "node --import tsx --test \"tests/**/*.test.ts\""
   },
   "devDependencies": {
+    "@cloudflare/workers-types": "^5.20261216.1",
+    "@types/node": "^22.20.8",
+    "tsx": "^4.23.18",
+    "typescript": "^5.9.3",
     "wrangler": "^4.40.0"
   }
 }
